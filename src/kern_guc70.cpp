@@ -35,6 +35,7 @@ static bool xgArg(const char *name) {
 		if (!strcmp(name, d.arg)) return !d.off || !checkKernelArgument(d.off) || checkKernelArgument(name);
 	return checkKernelArgument(name);
 }
+// Calls with the default names above use xgArg() directly, so it is clear they are on by default.
 #define checkKernelArgument xgArg
 // Estado do lote de contexto do WEX (so aparece nos relatorios daqui; o WEX tem o seu).
 static bool g15Guc70On {};
@@ -111,7 +112,7 @@ static void g15GucBootSanitize(IOPCIDevice *pci) {
  if(checkKernelArgument("-wex-g15-sched4-bootpanic"))
   panic("G15 GuC no boot: estado %u c000=%08x (ukernel %02x) c340=%08x c050=%08x irq=%08x rcs=%x bcs=%x | gdrst=%08x c000 depois=%08x fw=%u",
    rec[0],rec[1],(rec[1]>>8)&0xFF,rec[2],rec[3],rec[4],rec[5],rec[6],rec[7],rec[8],rec[9]);
- if(checkKernelArgument("-wex-g15-sched4") && !checkKernelArgument("-disablegfxfirmware"))IOSleep(4000); // tempo da foto
+ if(xgArg("-wex-g15-sched4") && !checkKernelArgument("-disablegfxfirmware"))IOSleep(4000); // tempo da foto
 }
 
 // G15 (28/11, docs/GUC-APPLE.md): diagnostico do escalonador 4. O IGHardwareGuC::loadGuCBinary panica sozinho
@@ -413,7 +414,7 @@ static void g15TraceFreeze() {
 // 4 resp max, 5 resp ignore_eff, 6 resp min, 7 erros, 8 RP0 MHz, 9 RPn MHz, 10 task status, 11 task freq (8 bits: max
 // unslice, min unslice, max slice, min slice, x 50/3 MHz), 12 PMINTRMSK antes, 13 PMINTRMSK ultimo, 14 rearmes, 15 size lido.
 static int g15SlpcOn=-1;
-static bool g15Slpc() {if(g15SlpcOn<0)g15SlpcOn=checkKernelArgument("-wex-g15-guc70-slpc")?1:0;return g15SlpcOn;}
+static bool g15Slpc() {if(g15SlpcOn<0)g15SlpcOn=xgArg("-wex-g15-guc70-slpc")?1:0;return g15SlpcOn;}
 static volatile uint32_t *g15SlpcVa {}; static uint32_t g15SlpcG {};
 static uint32_t g15SlpcSt[16] {};
 // GuCRC (04/12, docs/GUC70-SLPC.md "Passo seguinte"): -wex-g15-guc70-gucrc (so junto com -wex-g15-guc70-slpc) passa a
@@ -424,7 +425,7 @@ static uint32_t g15SlpcSt[16] {};
 // PG_ENABLE 0xA210 nao muda. g15GucRcSt: 0 subidas, 1 resp 0x3004, 2 A090 antes, 3 A090 depois, 4 regravacoes vistas,
 // 5 ultimo valor regravado, 6 conferencias, 7 A090 na ultima conferencia.
 static int g15GucRcOn=-1;
-static bool g15GucRc() {if(g15GucRcOn<0)g15GucRcOn=g15Slpc() && checkKernelArgument("-wex-g15-guc70-gucrc")?1:0;return g15GucRcOn;}
+static bool g15GucRc() {if(g15GucRcOn<0)g15GucRcOn=g15Slpc() && xgArg("-wex-g15-guc70-gucrc")?1:0;return g15GucRcOn;}
 static uint32_t g15GucRcSt[8] {};
 // Teto de 1200 MHz (04/12): PG_ENABLE 0xA210 = 0 no macOS (render, media e VDBOX sempre ligados) e 0x0007FFFF no
 // Windows (com PG_HYST de media 0xA0C4 = 0x19). Suspeita: o pcode conta as unidades ligadas na estimativa de IccMax da
@@ -434,7 +435,7 @@ static uint32_t g15GucRcSt[8] {};
 // 04/12 B3/B4: com 0x7FFFF (render tambem) 1 ENGINE_FAILURE no RCS em 30 min (recuperado); com 0x7FFFE (render sempre
 // ligado) 0 em 30 min e a GT a 1450 do mesmo jeito (o teto vinha do PG de media/VDBOX). -wex-g15-pg grava 0x7FFFE.
 static int g15PgWant=-2; static uint32_t g15PgSt[5] {};
-static int g15PgGet() {if(g15PgWant==-2)g15PgWant=checkKernelArgument("-wex-g15-pg")?0x7FFFE:-1;return g15PgWant;}
+static int g15PgGet() {if(g15PgWant==-2)g15PgWant=xgArg("-wex-g15-pg")?0x7FFFE:-1;return g15PgWant;}
 static int g15PgSysctl SYSCTL_HANDLER_ARGS {
  (void)arg1;(void)arg2; int v=g15PgGet(); const int e=sysctl_handle_int(oidp,&v,0,req);
  if(e || !req->newptr)return e;
@@ -1284,7 +1285,7 @@ static void g15SbaFix(const G15E4Ctx *e,uint32_t from,uint32_t to) {
 // g15FinN: 0 envios checados, 1 esperaram, 2 estouraram 500 us, 3 maior espera (us), 4 soma (us).
 static int g15FinOn=-1; static uint32_t g15FinN[6] {};
 static void g15FinWait(const G15E4Ctx *e) {
- if(g15FinOn<0)g15FinOn=checkKernelArgument("-wex-g15-guc70-nofinwait")?0:1;
+ if(g15FinOn<0)g15FinOn=xgArg("-wex-g15-guc70-nofinwait")?0:1;
  if(!g15FinOn || e->cls!=0)return;
  auto m=g15HangMmio; if(!m)return;
  auto r=[&](uint32_t o){return *reinterpret_cast<volatile uint32_t *>(m+o);};
@@ -2514,7 +2515,7 @@ __attribute__((noinline)) static const char *g15Guc35Swap(KernelPatcher &patcher
 #define G15_HAVE_GUC70 1
 #endif
 __attribute__((noinline)) static const char *g15Guc70Swap(KernelPatcher &patcher,mach_vm_address_t address,size_t size) {
- if(checkKernelArgument("-wex-g15-guc70-extfw")) {   // 9B.3: o XeGuC troca o firmware depois; aqui so o modo 70
+ if(xgArg("-wex-g15-guc70-extfw")) {   // 9B.3: o XeGuC troca o firmware depois; aqui so o modo 70
   if(size<0xE0400+0x66300)return "ExtSize";
   g15Guc70AppleBlob=reinterpret_cast<const uint8_t *>(address+0xE0400);
   g15Guc70Ext=true; g15Guc70On=true;
@@ -4312,7 +4313,7 @@ static uint64_t g15AdsWrap(void *guc) {
 }
 
 __attribute__((noinline)) static void g15Sched4Diag(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
- if(!checkKernelArgument("-wex-g15-sched4") || checkKernelArgument("-disablegfxfirmware"))return;
+ if(!xgArg("-wex-g15-sched4") || checkKernelArgument("-disablegfxfirmware"))return;
  const char *state="SymbolMismatch";
  const auto fn=patcher.solveSymbol<mach_vm_address_t>(index,"__ZN13IGHardwareGuC13loadGuCBinaryEv",address,size);
  patcher.clearError();
@@ -4329,7 +4330,7 @@ __attribute__((noinline)) static void g15Sched4Diag(KernelPatcher &patcher,size_
  }
  IORegistryEntry::getRegistryRoot()->setProperty("G15Sched4Diag",state);
  SYSLOG("igfx","G15 sched4 diag v2: %s",state);
- if(checkKernelArgument("-wex-g15-guc70")) {
+ if(xgArg("-wex-g15-guc70")) {
   // etapa 1 do GuC 70: troca pelo 70, ADS/parametros 70 no g15AdsWrap e panic de diagnostico logo depois do READY
   g15SmbWithOptions=reinterpret_cast<decltype(g15SmbWithOptions)>(patcher.solveSymbol<mach_vm_address_t>(index,
    "__ZN20IGSharedMappedBuffer11withOptionsEP11IGAccelTaskmjj",address,size));patcher.clearError();
@@ -4388,7 +4389,7 @@ __attribute__((noinline)) static void g15Sched4Diag(KernelPatcher &patcher,size_
   const bool ok=patcher.routeMultiple(index,&et,1,address,size);patcher.clearError();
   IORegistryEntry::getRegistryRoot()->setProperty("G15GucHangRouted",ok);
  }
- if(checkKernelArgument("-wex-g15-noccs")) {
+ if(xgArg("-wex-g15-noccs")) {
   static const uint8_t f[]="EnableMultiContext",r[]="EnableMultiContexX";
   auto site=reinterpret_cast<uint8_t *>(address+0x94AC6);
   bool ok=size>0x94AC6+sizeof(f) && !memcmp(site,f,sizeof(f));
