@@ -2453,7 +2453,12 @@ __attribute__((noinline)) static void g15Sched4Trace(KernelPatcher &patcher,size
  g15TrFill(wraps,typename g15TrMake<g15TrCount>::type{});
  uint32_t ok=0;
  const size_t from=fb?g15TrAccelCount:0, to=fb?g15TrCount:g15TrAccelCount;
+ // 07/12 (WhateverXe#294): cada etapa e um trampolim dos 4 KB de memoria executavel temporaria do Lilu, compartilhados
+ // por todos os plugins (AppleALC, ganchos tardios de outras kexts ficavam sem espaco). Sem -xeguc-trace so entram as
+ // etapas com funcao: 8 (loadGuCBinary: confere o READY) e 10 (createUkContext: WAs de motor do G15GtWa).
+ const bool trace=checkKernelArgument("-xeguc-trace");
  for(size_t i=from;i<to;++i) {
+  if(!trace && i!=8 && i!=10)continue;
   if(i==9 && g15Guc70E3)continue;   // etapa 3: registerCommandTransportBuffers trocado por patch na entrada
   KernelPatcher::RouteRequest req(g15TrNames[i],wraps[i],g15TrOrg[i]);
   if(patcher.routeMultiple(index,&req,1,address,size))++ok;
