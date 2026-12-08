@@ -19,6 +19,7 @@
 #include "kern_guc70.hpp"
 #include "kern_v8h_fast.hpp"
 #include "kern_e7_recovery_policy.hpp"
+#include "kern_c000_watch_policy.hpp"
 
 #define kextIntelTGL xegucTgl
 // Defaults (no boot-args needed). These old fork names are treated as set; each has an off switch:
@@ -348,6 +349,27 @@ static uint32_t g15V8hFastSt[8] {};
 // 0 enabled, 1 HEAD==TAIL matched, 2 stamps completed on hard-discard, 3 banned-guilty hard-discarded
 static uint32_t g15E7HtFixSt[4] {};
 static bool g15E7HtFixOn() {static int v=-1;if(v<0){v=checkKernelArgument("-xeguc-no-e7htfix")?0:1;g15E7HtFixSt[0]=static_cast<uint32_t>(v);}return v!=0;}
+// 0 enabled, 1 confirmRuns, 2 lastRawNonReady, 3 transientRecovered, 4 recoverTriggered, 5 lastConfirmed, 6 lastFwAck
+static uint32_t g15C000WatchSt[7] {};
+static bool g15C000FixOn() {static int v=-1;if(v<0){v=checkKernelArgument("-xeguc-no-c000fix")?0:1;g15C000WatchSt[0]=static_cast<uint32_t>(v);}return v!=0;}
+static uint32_t g15ConfirmGucStatus(volatile uint8_t *m,bool stopOnBusy,bool &fwAckOut) {
+ fwAckOut=false;
+ if(!m)return 0;
+ auto r=[&](uint32_t a){return *reinterpret_cast<volatile uint32_t *>(m+a);};
+ auto w=[&](uint32_t a,uint32_t v){*reinterpret_cast<volatile uint32_t *>(m+a)=v;};
+ // Dedicated FORCEWAKE_GT bit 8 (0x0100): unused by Apple(0), GuC(3), RPS/SLPC(5), E7Full(6), EvtTimeout(7).
+ w(0xA188,0x01000100U);
+ uint32_t ack=0;
+ for(int i=0;i<500 && !((ack=r(0x130044))&0x100U);++i)IODelay(10);
+ fwAckOut=(ack&0x100U)!=0;
+ uint32_t gs=r(0xC000);
+ for(int i=0;i<200 && !XEGUCC000Watch::isGucReady(gs) && (!stopOnBusy || (!g15E7Busy && !g15E7Dead));++i) {
+  IODelay(100);
+  gs=r(0xC000);
+ }
+ w(0xA188,0x01000000U);
+ return gs;
+}
 static bool g15V8hOn();
 static bool g15V8hHeld(const struct G15E4Ctx *e);
 static uint32_t g15V8hEnd(const struct G15E4Ctx *e);
@@ -2051,6 +2073,8 @@ static bool g15E4Tick() {
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70V8hFast",g15V8hFastSt,sizeof(g15V8hFastSt));
  g15E7HtFixOn();
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70E7HtFix",g15E7HtFixSt,sizeof(g15E7HtFixSt));
+ g15C000FixOn();
+ IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70C000Watch",g15C000WatchSt,sizeof(g15C000WatchSt));
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70Rps",g15E6Rps,sizeof(g15E6Rps));
  if(g15Slpc())IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70Slpc",g15SlpcSt,sizeof(g15SlpcSt));
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70Cls",g15E8Cls,sizeof(g15E8Cls));
@@ -2093,7 +2117,25 @@ static bool g15E4Tick() {
   if(g15E7HangPanic() ? (e[3] || e[4] || e[9]) : g15E7[30]!=0)
    g15E4Panic("vigia: G2H de reset/falha de motor/crash (reset, engfail, crash)",e[3],e[4],g15E7HangPanic()?e[9]:g15E7[30]);
   const uint32_t gs=r(0xC000);
-  if(!g15E7Busy && !g15E7Dead && gs && gs!=0xFFFFFFFFU && ((gs>>8)&0xFF)!=0xF0)g15E4Panic("vigia: GuC saiu do READY (c000)",gs,0,0);
+  if(XEGUCC000Watch::needsConfirm(g15E7Busy!=0,g15E7Dead!=0,gs)) {
+   const bool c000Fix=g15C000FixOn();
+   if(!c000Fix)g15E4Panic("vigia: GuC saiu do READY (c000)",gs,0,0);
+   ++g15C000WatchSt[1]; g15C000WatchSt[2]=gs;
+   bool fwAck=false;
+   const uint32_t gs2=g15ConfirmGucStatus(m,true,fwAck);
+   g15C000WatchSt[5]=gs2; g15C000WatchSt[6]=fwAck?1U:0U;
+   const auto act=XEGUCC000Watch::evaluateConfirmed(c000Fix,g15E7HangPanic(),g15E7Busy!=0 || g15E7Dead!=0,fwAck,gs2);
+   if(act==XEGUCC000Watch::WatchAction::Ok) {
+    if(XEGUCC000Watch::isGucReady(gs2))++g15C000WatchSt[3];
+    IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70C000Watch",g15C000WatchSt,sizeof(g15C000WatchSt));
+   } else if(act==XEGUCC000Watch::WatchAction::TriggerRecovery) {
+    ++g15C000WatchSt[4];
+    IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70C000Watch",g15C000WatchSt,sizeof(g15C000WatchSt));
+    g15E7Dead=1; __atomic_or_fetch(&g15E7Want,0x10U,__ATOMIC_RELAXED); g15E7Kick(0,7);
+   } else {
+    g15E4Panic("vigia: GuC saiu do READY (c000)",gs2,gs,fwAck?1U:0U);
+   }
+  }
   if(auto c=g15Guc70CtbVa;c && !g15E7Busy){g15Clf(c);g15Clf(c+0x800/4);__asm__ volatile("mfence":::"memory");
    if(c[2] || c[0x202])g15E4Panic("vigia: status de CTB com erro (H2G, G2H)",c[2],c[0x202],0);}
  }
@@ -4172,8 +4214,17 @@ static void g15E7Fire(thread_call_param_t,thread_call_param_t) {
  static uint32_t catDone=0;
  uint64_t now=0; absolutetime_to_nanoseconds(mach_absolute_time(),&now);
  if(g15E8WakeCheck && g15HangMmio) {   // etapa 8 v4: GuC sem READY 3 s depois do despertar -> recuperacao completa
-  g15E8WakeCheck=0; const uint32_t c=*reinterpret_cast<volatile uint32_t *>(g15HangMmio+0xC000); g15E8[18]=c;
-  if(((c>>8)&0xFF)!=0xF0){++g15E8[38];g15E7Dead=1;__atomic_or_fetch(&g15E7Want,0x10U,__ATOMIC_RELAXED);g15E7Trig=7;}
+  g15E8WakeCheck=0; uint32_t c=*reinterpret_cast<volatile uint32_t *>(g15HangMmio+0xC000);
+  const bool c000Fix=g15C000FixOn();
+  bool fwAck=true;
+  if(c000Fix && !XEGUCC000Watch::isGucReady(c)) {
+   ++g15C000WatchSt[1]; g15C000WatchSt[2]=c;
+   c=g15ConfirmGucStatus(g15HangMmio,false,fwAck);
+   g15C000WatchSt[5]=c; g15C000WatchSt[6]=fwAck?1U:0U;
+   if(XEGUCC000Watch::isGucReady(c))++g15C000WatchSt[3];
+  }
+  g15E8[18]=c;
+  if(XEGUCC000Watch::wakeNeedsReload(c000Fix,fwAck,c)){if(c000Fix)++g15C000WatchSt[4];++g15E8[38];g15E7Dead=1;__atomic_or_fetch(&g15E7Want,0x10U,__ATOMIC_RELAXED);g15E7Trig=7;}
  }
  const bool catPend=g15E7CatN!=catDone;
  bool full=g15E7Dead || g15E7Want;
@@ -4229,6 +4280,7 @@ static void g15E7Fire(thread_call_param_t,thread_call_param_t) {
  if(g15HrN){IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70HangBb",g15HrB,sizeof(g15HrB));IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70HangBbH",g15HrBh,sizeof(g15HrBh));}   // v8h12
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70E7",g15E7,sizeof(g15E7));
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70E7HtFix",g15E7HtFixSt,sizeof(g15E7HtFixSt));
+ IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70C000Watch",g15C000WatchSt,sizeof(g15C000WatchSt));
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70E8",g15E8,sizeof(g15E8));IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70V8",g15V8C,sizeof(g15V8C));
 }
 
