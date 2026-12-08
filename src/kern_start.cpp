@@ -152,6 +152,8 @@ PluginConfiguration ADDPR(config) {
 		// 9B.5: ligado por padrao. Com -disablegfxfirmware o driver da Apple fica no escalonador do host (sem GuC) e o
 		// XeGuC nao tem o que fazer. O WEX ve "XeGuC" no IORegistry (sem "Off") e entra no modo firmware sozinho.
 		if (checkKernelArgument("-disablegfxfirmware")) { status("Off (-disablegfxfirmware)"); return; }
+		if (checkKernelArgument("-xeguc-noslpc"))
+			IORegistryEntry::getRegistryRoot()->setProperty("XeGuCNoSLPC", true);
 		status("Loaded");
 		// 9B.4: GuC vivo do boot anterior (reboot quente) resetado antes do FB/acelerador, como o processKernel do WEX fazia
 		lilu.onPatcherLoadForce([](void *, KernelPatcher &) {
