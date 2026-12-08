@@ -1,6 +1,6 @@
 # XeGuC
 
-**Intel GuC firmware 70 for the Gen12 Xe-LP iGPU on macOS** · [Português](README.pt-BR.md)
+**Intel GuC firmware 70 for the Gen12 Xe-LP iGPU on macOS** · [Português](README.pt-BR.md) · **[Local Patches (`local/0.1.0-sync-a560cc9`)](LOCAL_PATCHES.md)**
 
 On an Alder Lake / Raptor Lake laptop, the iGPU runs on macOS through [WhateverXe](https://github.com/b00t0x/WhateverXe) and Apple's `AppleIntelTGLGraphics` driver. That driver can let the GPU's GuC microcontroller schedule the work (Apple's "scheduler 4"), but it only knows the GuC 33 firmware it was built with, and on these GPUs that path fails to load ("GUC Binary Load Failure"). So the usual setup forces the host scheduler with `-disablegfxfirmware`.
 
