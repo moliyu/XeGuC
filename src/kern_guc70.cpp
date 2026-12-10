@@ -585,6 +585,16 @@ static bool g15M3oLoadFw(void *igguc) {
  if(!g15M3oHw && g15M3oWith && accel)g15M3oHw=g15M3oWith(accel);
  g15M3oSt[1]=g15M3oHw?1:0;
  SYSLOG("igfx","G15 modo3 oficial: loadFirmware #%u accel=%p IGHardwareGuC=%p",g15M3oSt[0],accel,g15M3oHw);
+ // Etapa 2 v2 (10/12): o IGGuC nasce com flags 0x7 (IGScheduler::initWithOptions grava em sched+0xc), sem o 0x10
+ // (serializeSubmission): no modo 3 a ordem dentro de um indice e da fila FIFO do firmware da Apple, que o GuC 70 nao
+ // tem (1o boot da etapa 2: composicao errada). O IGHardwareRingBuffer testa sched+0xc & 0x10 a cada envio, entao ligar
+ // aqui poe no anel a espera do modo 4 (MI_SEMAPHORE_WAIT no slot do proprio indice), que o v8 do XeGuC ja trata.
+ // -xeguc-modo3-serial liga (teste A/B).
+ if(igguc && checkKernelArgument("-xeguc-modo3-serial")) {
+  auto fl=reinterpret_cast<volatile uint32_t *>(static_cast<uint8_t *>(igguc)+0xc);
+  const uint32_t antes=*fl; if((antes&0xFF)==0x7)*fl=antes|0x10U;
+  uint32_t sv[2] {antes,*fl}; IORegistryEntry::getRegistryRoot()->setProperty("G15M3OficialSerial",sv,sizeof(sv));
+ }
  IORegistryEntry::getRegistryRoot()->setProperty("G15M3Oficial",g15M3oSt,sizeof(g15M3oSt));
  return g15M3oHw!=nullptr;
 }
@@ -4675,12 +4685,15 @@ static uint64_t g15EvtTimeoutWrap(void *self,uint64_t idx,uint64_t c,uint64_t d,
  // teste. O log do kernel nao guarda as linhas do XeGuC e o IORegistry some no reboot: o panic leva os contadores.
  // v2 panicava no 1o, que vem do proprio IntelAccelerator::startGraphicsEngine (finishAllStamps -> restart_channel,
  // indice 8): agora panica no N-esimo (xeguc-modo3-panicn=N, padrao 3; 0 = nunca) e guarda indice e hora dos 8 primeiros.
+ // Com MMIO o panic sai depois da leitura dos motores (G15GucHang), com os registradores no texto.
+ bool m3Panic=false;
  if(g15M3oOn()) {
   static uint32_t lim=0xFFFFFFFFU; if(lim==0xFFFFFFFFU){lim=3;PE_parse_boot_argn("xeguc-modo3-panicn",&lim,sizeof(lim));}
   const uint32_t k=__atomic_add_fetch(&g15M3oSt[7],1,__ATOMIC_RELAXED);
   if(k<=8)g15M3oEt[k-1]=static_cast<uint32_t>(idx&0xFF)|static_cast<uint32_t>(g15E8Now()/100000000ULL)<<8;
-  if(lim && k>=lim) {
-   const uint32_t c000=m?*reinterpret_cast<volatile uint32_t *>(m+0xC000):0xFFFFFFFFU;
+  m3Panic=lim && k>=lim;
+  if(m3Panic && !m) {   // sem MMIO: so os contadores (com MMIO o panic sai abaixo, com os registradores dos motores)
+   const uint32_t c000=0xFFFFFFFFU;
    const uint32_t *a=g15M3oAc,*t=g15M3oSt,*e=g15M3oEt;
    panic("G15 modo3 oficial etapa 2: eventTimeout #%u | st load %u hw %u msgs %u ult %x mask %x bloco %u canLoad %u | "
     "push %u desc %u ult %x cleanup %u | E4 envios %u ids %u | c000=%08x | et %x %x %x %x %x %x %x %x | "
@@ -4709,6 +4722,16 @@ static uint64_t g15EvtTimeoutWrap(void *self,uint64_t idx,uint64_t c,uint64_t d,
   uint32_t rec[30] {static_cast<uint32_t>(idx),guc,dw0};
   for(int i=0;i<3;++i)for(int j=0;j<9;++j)rec[3+i*9+j]=v[i][j];
   IORegistryEntry::getRegistryRoot()->setProperty("G15GucHang",rec,sizeof(rec));
+  if(m3Panic) {   // modo 3 oficial (10/12 v2 da etapa 2): contadores + motores no N-esimo eventTimeout
+   const uint32_t *t=g15M3oSt,*e=g15M3oEt,*a=g15M3oAc;
+   const uint32_t rtype=*reinterpret_cast<volatile uint32_t *>(static_cast<uint8_t *>(self)+0x94);
+   panic("G15 modo3 etapa 2: eventTimeout #%u idx %u tipo %u | msgs %u mask %x push %u desc %u ult %x cleanup %u | E4 envios %u"
+    " ids %u | et %x %x %x %x %x %x %x %x | c000=%08x dw0=%08x | RCS h=%x t=%x acthd=%x ipehr=%08x idone=%08x bb=%x els=%08x:%08x"
+    " | BCS h=%x t=%x acthd=%x ipehr=%08x | VCS h=%x t=%x acthd=%x ipehr=%08x | FAULT %08x tlb=%08x:%08x | BCS esr=%08x eir=%08x"
+    " | msgs %x %x %x %x %x %x %x %x",t[7],static_cast<unsigned>(idx),rtype,t[2],t[4],t[8],t[9],t[10],t[11],g15E4St[0],g15E4St[1],
+    e[0],e[1],e[2],e[3],e[4],e[5],e[6],e[7],guc,dw0,v[0][0],v[0][1],v[0][2],v[0][3],v[0][4],v[0][5],v[0][7],v[0][8],
+    v[1][0],v[1][1],v[1][2],v[1][3],v[2][0],v[2][1],v[2][2],v[2][3],flt,fd0,fd1,bes,bei,a[8],a[9],a[10],a[11],a[12],a[13],a[14],a[15]);
+  }
   // GuC 70 (etapa 5 v3): mesmo panic, mas com o estado do envio 70 (contadores, G2H, CTB, semaforos, CCID)
   // Etapa 7: sem -wex-g15-guc70-hangpanic o timeout vira recuperacao. No escalonador 4 o eventTimeout da Apple nao faz
   // nada (checkForProgress = 1, processGPUReset vazio): o mesmo indice com 2 timeouts seguidos (ate 30 s entre eles) pede a
