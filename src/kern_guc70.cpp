@@ -4053,7 +4053,7 @@ static void g15PpCopy(uint64_t pml4,uint64_t va,uint32_t *h) {
 // (mesma posicao do G15Guc70Cat): 0 estado da caminhada no PPGTT (g15PpWalk: 0 ok, 1..4 entrada ausente no nivel, 5 sem
 // mapa, 8 sem PML4, 0xFF sem contexto), 1/2 entrada final, 3 tipo | pid << 8 do evento mais novo ANTES do CAT que cobre a
 // VA... (v1). v2: 3..11 ate 3 registros da pagina na tabela g15RelPg (tipo, idade ms, objeto da tabela; podem ser de
-// processos diferentes), 12 registros achados, 13 idade do mais velho no balde (cobertura), 14 total de eventos.
+// processos diferentes), 12 registros achados, 13/15 idade do mais velho no balde (cobertura) das tabelas unmap/dummy e map/remap, 14 total.
 static mach_vm_address_t g15RelOrg[4] {};
 static bool g15RelOn() {static int on=-1; if(on<0)on=(g15M3On() || checkKernelArgument("-xeguc-relog"))?1:0; return on==1;}
 static void g15RelPgPut(uint32_t ty,const void *pt,const uint64_t *r,uint32_t ms);
@@ -4075,27 +4075,27 @@ static uint64_t g15RelRemap(void *pt,const uint64_t *r,uint64_t a,uint64_t b) {
 static uint64_t g15RelDummy(void *pt,const uint64_t *r,uint64_t a) {g15RelPut(3,pt,r,a,0); return FunctionCast(g15RelDummy,g15RelOrg[3])(pt,r,a);}
 // v2 (10/12 09:57): o anel cobria so ~280 ms (~16 mil mapRange/s). Tabela "ultimo evento por pagina": 8192 baldes x 4
 // vias x 4 dw (pagina baixo, pagina alto | tipo << 24, objeto da tabela baixo, ms); cada chamada marca ate 512 paginas.
-static uint32_t g15RelPg[8192*4*4] {};
+static uint32_t g15RelPg[2][8192*4*4] {};   // v3: [0] unmap/dummy, [1] map/remap (o map enchia tudo)
 static void g15RelPgPut(uint32_t ty,const void *pt,const uint64_t *r,uint32_t ms) {
  const uint32_t ptl=static_cast<uint32_t>(reinterpret_cast<uintptr_t>(pt));
  uint64_t pg=r[0]>>12; uint64_t np=(r[1]+0xFFF)>>12; if(np>512)np=512;
  for(;np;--np,++pg) {
-  uint32_t *b=&g15RelPg[((static_cast<uint32_t>(pg)*2654435761U)>>19)*16]; uint32_t *w=b;
+  uint32_t *b=&g15RelPg[(ty==1 || ty==2)?1:0][((static_cast<uint32_t>(pg)*2654435761U)>>19)*16]; uint32_t *w=b;
   const uint32_t lo=static_cast<uint32_t>(pg), hi=static_cast<uint32_t>(pg>>32)&0xFFFFFF;
   for(int j=0;j<4;++j){uint32_t *c=b+j*4; if(c[0]==lo && (c[1]&0xFFFFFF)==hi && c[2]==ptl){w=c;break;} if(static_cast<int32_t>(c[3]-w[3])<0)w=c;}
   w[0]=lo; w[1]=hi|(ty<<24); w[2]=ptl; w[3]=ms?ms:1;
  }
 }
 static void g15RelFind(uint64_t va,uint32_t ms,uint32_t *x) {
- const uint64_t pg=va>>12; const uint32_t *b=&g15RelPg[((static_cast<uint32_t>(pg)*2654435761U)>>19)*16];
- uint32_t n=0, old=0;
+ const uint64_t pg=va>>12; uint32_t n=0, old[2]={0,0};
+ for(int t=0;t<2;++t){ const uint32_t *b=&g15RelPg[t][((static_cast<uint32_t>(pg)*2654435761U)>>19)*16];
  for(int j=0;j<4;++j) {
   const uint32_t *c=b+j*4; if(!c[3])continue;
-  const uint32_t age=ms-c[3]; if(static_cast<int32_t>(age)>=0 && age>old)old=age;
+  const uint32_t age=ms-c[3]; if(static_cast<int32_t>(age)>=0 && age>old[t])old[t]=age;
   if(c[0]!=static_cast<uint32_t>(pg) || (c[1]&0xFFFFFF)!=(static_cast<uint32_t>(pg>>32)&0xFFFFFF))continue;
   if(n<3){x[3+n*3]=c[1]>>24; x[4+n*3]=age; x[5+n*3]=c[2];} ++n;
- }
- x[12]=n; x[13]=old; x[14]=__atomic_load_n(&g15RelN,__ATOMIC_RELAXED);
+ }}
+ x[12]=n; x[13]=old[0]; x[15]=old[1]; x[14]=__atomic_load_n(&g15RelN,__ATOMIC_RELAXED);
 }
 static uint32_t g15HrC[2][4][128] {};   // v8h10
 static uint32_t g15HrR[2][4][64] {};
