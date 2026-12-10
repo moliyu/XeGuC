@@ -369,6 +369,7 @@ static volatile uint64_t g15M3CrossMask {};
 // 9 em voo soltos por contexto que saiu, 10 em voo vencidos (5 s e anel vazio), 11 tabela cheia (vai direto), 12 noserial aplicado
 // (0x5E10), 13 maior retido, 14 esperas do proprio indice vistas (sobra do serializeSubmission), 15 limpezas do em voo
 // v2: 16 trechos do mesmo contexto em voo enviados direto, 17 idem soltos pela bomba, 18 fotos da fila (G15Guc70M3Snap)
+// v4: 5 = trechos sem stamp proprio (agora ocupam o indice ate o stamp do mesmo contexto), 19 deles soltos sem stamp (50 ms)
 static uint32_t g15M3St[20] {};
 static bool g15V8hOn();
 static bool g15V8hHeld(const struct G15E4Ctx *e);
@@ -3571,7 +3572,7 @@ static void g15V8hFire(thread_call_param_t,thread_call_param_t) {
 // ordem de chegada entre contextos do mesmo indice; waitIdx = indice proprio. Recuperacao/recarga soltam tudo e zeram os
 // em voo (g15V8hReleaseAll); contexto que sai solta o em voo dele. Em voo ha mais de 5 s sem stamp so e solto com o anel
 // dele vazio (head = tail na LRC): soltar com ele rodando deixaria o slot andar fora de ordem (o que derrubou a v8e).
-struct G15M3Fly {uint64_t hc, t; uint32_t val; uint8_t busy;};
+struct G15M3Fly {uint64_t hc, t; uint32_t val; uint8_t busy, nov;};   // v4: nov = em voo sem stamp ainda (batch sem o submitStamp)
 static G15M3Fly g15M3Fly[64] {};
 static uint32_t g15M3Seq {};
 static uint32_t g15M3CrossSq[64] {}; static uint64_t g15M3CrossT[64] {};
@@ -3604,6 +3605,12 @@ static bool g15M3WaitsOk(const XEGUCV8HFast::M3Scan &s,uint64_t &mask) {
 }
 static bool g15M3FlyFree(uint32_t idx,uint64_t now) {   // sob g15E4Lock
  auto &f=g15M3Fly[idx]; if(!f.busy)return true;
+ if(f.nov) {   // v4: batch sem stamp; o stamp do mesmo contexto vem no envio seguinte (submitStamp) e passa direto
+  auto e=g15E4Find(f.hc);
+  if(!e || !e->cpu || !g15E7Alive(e)){f.busy=0;++g15M3St[9];return true;}
+  if(now-f.t>50000000ULL){f.busy=0;++g15M3St[19];return true;}
+  return false;
+ }
  uint32_t v=0;
  if(!g15M3Slot(idx,v) || XEGUCV8HFast::m3FlyDone(true,f.val,v)){f.busy=0;return true;}
  auto e=g15E4Find(f.hc);
@@ -3616,8 +3623,10 @@ static bool g15M3FlyFree(uint32_t idx,uint64_t now) {   // sob g15E4Lock
 }
 static void g15M3FlyMark(uint32_t idx,const G15E4Ctx *e,const XEGUCV8HFast::M3Scan &s,uint64_t now) {
  if(idx>=64)return;
- if(!s.hasOwnWrite){++g15M3St[5];return;}   // sem valor para esperar: o proximo do indice nao fica atras deste
- g15M3Fly[idx]=G15M3Fly{e->hc,now,s.ownWriteVal,1};
+ // v4 (10/12 09:27, CAT em rajada): o trecho sem stamp tambem ocupa o indice. A Apple manda batch e stamp em envios
+ // separados (submitBatchBuffer, submitStamp); soltar o indice no batch deixava outro contexto rodar junto, fora de ordem.
+ if(!s.hasOwnWrite){++g15M3St[5]; g15M3Fly[idx]=G15M3Fly{e->hc,now,0,1,1}; return;}
+ g15M3Fly[idx]=G15M3Fly{e->hc,now,s.ownWriteVal,1,0};
 }
 static void g15M3FlyClear() {memset(g15M3Fly,0,sizeof(g15M3Fly)); ++g15M3St[15];}
 static void g15M3FlyDrop(const G15E4Ctx *e) {for(auto &f:g15M3Fly)if(f.busy && f.hc==e->hc){f.busy=0;++g15M3St[9];}}
@@ -3678,7 +3687,7 @@ static bool g15M3Try(G15E4Ctx *e,uint32_t from,uint32_t tail) {
  for(uint32_t i=0;i<g15V8HN && !busy;++i)if(g15V8H[i].waitIdx==static_cast<uint8_t>(idx))busy=true;   // FIFO: ha fila
  uint64_t wm=0; const bool cross=g15M3CrossOn() && !g15M3WaitsOk(s,wm);
  if(!busy && !cross) {
-  if(same){if(s.hasOwnWrite){g15M3Fly[idx].val=s.ownWriteVal; g15M3Fly[idx].t=now;} ++g15M3St[16];}
+  if(same){if(s.hasOwnWrite){g15M3Fly[idx].val=s.ownWriteVal; g15M3Fly[idx].t=now; g15M3Fly[idx].nov=0;} ++g15M3St[16];}
   else {g15M3FlyMark(static_cast<uint32_t>(idx),e,s,now); ++g15M3St[4];}
   return false;
  }
@@ -3725,7 +3734,7 @@ static void g15M3Pump() {   // sob g15E4Lock
    }
    g15V8hGo(e,to,now-h.t0); ++g15M3St[3]; ++g15V8HSt[2];
    if(!s.parseOk)++g15M3St[6];
-   else if(same){if(s.hasOwnWrite){g15M3Fly[x].val=s.ownWriteVal; g15M3Fly[x].t=now;} ++g15M3St[17];}
+   else if(same){if(s.hasOwnWrite){g15M3Fly[x].val=s.ownWriteVal; g15M3Fly[x].t=now; g15M3Fly[x].nov=0;} ++g15M3St[17];}
    else g15M3FlyMark(x,e,s,now);
    if(h.n>1){for(uint32_t j=1;j<h.n;++j){h.seg[j-1]=h.seg[j]; h.sq[j-1]=h.sq[j];} --h.n; h.t0=h.tser=now;}
    else g15V8hDel(&h);
