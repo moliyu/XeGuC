@@ -4052,16 +4052,18 @@ static void g15PpCopy(uint64_t pml4,uint64_t va,uint32_t *h) {
 // -xeguc-fifo ou -xeguc-relog. G15Guc70Rel = contagem por tipo. No CAT (g15E8CatResolve), G15Guc70CatPp = 8 x 16 dw
 // (mesma posicao do G15Guc70Cat): 0 estado da caminhada no PPGTT (g15PpWalk: 0 ok, 1..4 entrada ausente no nivel, 5 sem
 // mapa, 8 sem PML4, 0xFF sem contexto), 1/2 entrada final, 3 tipo | pid << 8 do evento mais novo ANTES do CAT que cobre a
-// VA, 4 idade (ms), 5/6 inicio, 7 tamanho, 8 objeto, 9 eventos que cobrem a VA, 10 janela do anel (ms), 11 total,
-// 12..15 idade do mais novo por tipo (unmap, map, remap, dummy; 0xFFFFFFFF nenhum).
+// VA... (v1). v2: 3..11 ate 3 registros da pagina na tabela g15RelPg (tipo, idade ms, objeto da tabela; podem ser de
+// processos diferentes), 12 registros achados, 13 idade do mais velho no balde (cobertura), 14 total de eventos.
 static mach_vm_address_t g15RelOrg[4] {};
 static bool g15RelOn() {static int on=-1; if(on<0)on=(g15M3On() || checkKernelArgument("-xeguc-relog"))?1:0; return on==1;}
+static void g15RelPgPut(uint32_t ty,const void *pt,const uint64_t *r,uint32_t ms);
 static void g15RelPut(uint32_t ty,const void *pt,const uint64_t *r,uint64_t a,uint64_t b) {
  const uint32_t k=__atomic_fetch_add(&g15RelN,1,__ATOMIC_RELAXED); uint32_t *e=&g15RelLog[(k%2048)*8];
  const int p=g15E4SelfPid?reinterpret_cast<int (*)()>(g15E4SelfPid)():0; ++g15RelSt[ty&3];
  e[0]=static_cast<uint32_t>(g15E8Now()/1000000ULL); e[1]=ty|(static_cast<uint32_t>(p)<<8);
  e[2]=static_cast<uint32_t>(r[0]); e[3]=static_cast<uint32_t>(r[0]>>32); e[4]=static_cast<uint32_t>(r[1]);
  e[5]=static_cast<uint32_t>(reinterpret_cast<uintptr_t>(pt)); e[6]=static_cast<uint32_t>(a); e[7]=static_cast<uint32_t>(b);
+ g15RelPgPut(ty,pt,r,e[0]);
 }
 static uint64_t g15RelUnmap(void *pt,const uint64_t *r) {g15RelPut(0,pt,r,0,0); return FunctionCast(g15RelUnmap,g15RelOrg[0])(pt,r);}
 static uint64_t g15RelMap(void *pt,const uint64_t *r,uint64_t a,uint64_t b) {
@@ -4071,21 +4073,29 @@ static uint64_t g15RelRemap(void *pt,const uint64_t *r,uint64_t a,uint64_t b) {
  const uint64_t v=FunctionCast(g15RelRemap,g15RelOrg[2])(pt,r,a,b); g15RelPut(2,pt,r,a,b); return v;
 }
 static uint64_t g15RelDummy(void *pt,const uint64_t *r,uint64_t a) {g15RelPut(3,pt,r,a,0); return FunctionCast(g15RelDummy,g15RelOrg[3])(pt,r,a);}
-static void g15RelFind(uint64_t va,uint32_t ms,uint32_t *x) {
- const uint32_t n=__atomic_load_n(&g15RelN,__ATOMIC_ACQUIRE), m=n<2048?n:2048;
- x[11]=n; x[4]=x[12]=x[13]=x[14]=x[15]=0xFFFFFFFFU;
- for(uint32_t i=0;i<m;++i) {
-  const uint32_t *e=&g15RelLog[((n-1-i)%2048)*8];
-  const int32_t age=static_cast<int32_t>(ms-e[0]);
-  if(i==m-1)x[10]=static_cast<uint32_t>(age);
-  if(age<0)continue;   // depois do CAT
-  const uint64_t st=(static_cast<uint64_t>(e[3])<<32)|e[2];
-  if(!(va>=st && va-st<e[4]))continue;
-  const uint32_t ty=e[1]&3;
-  if(!x[9]){x[3]=e[1]; x[4]=static_cast<uint32_t>(age); x[5]=e[2]; x[6]=e[3]; x[7]=e[4]; x[8]=e[5];}
-  ++x[9];
-  if(x[12+ty]==0xFFFFFFFFU)x[12+ty]=static_cast<uint32_t>(age);
+// v2 (10/12 09:57): o anel cobria so ~280 ms (~16 mil mapRange/s). Tabela "ultimo evento por pagina": 8192 baldes x 4
+// vias x 4 dw (pagina baixo, pagina alto | tipo << 24, objeto da tabela baixo, ms); cada chamada marca ate 512 paginas.
+static uint32_t g15RelPg[8192*4*4] {};
+static void g15RelPgPut(uint32_t ty,const void *pt,const uint64_t *r,uint32_t ms) {
+ const uint32_t ptl=static_cast<uint32_t>(reinterpret_cast<uintptr_t>(pt));
+ uint64_t pg=r[0]>>12; uint64_t np=(r[1]+0xFFF)>>12; if(np>512)np=512;
+ for(;np;--np,++pg) {
+  uint32_t *b=&g15RelPg[((static_cast<uint32_t>(pg)*2654435761U)>>19)*16]; uint32_t *w=b;
+  const uint32_t lo=static_cast<uint32_t>(pg), hi=static_cast<uint32_t>(pg>>32)&0xFFFFFF;
+  for(int j=0;j<4;++j){uint32_t *c=b+j*4; if(c[0]==lo && (c[1]&0xFFFFFF)==hi && c[2]==ptl){w=c;break;} if(static_cast<int32_t>(c[3]-w[3])<0)w=c;}
+  w[0]=lo; w[1]=hi|(ty<<24); w[2]=ptl; w[3]=ms?ms:1;
  }
+}
+static void g15RelFind(uint64_t va,uint32_t ms,uint32_t *x) {
+ const uint64_t pg=va>>12; const uint32_t *b=&g15RelPg[((static_cast<uint32_t>(pg)*2654435761U)>>19)*16];
+ uint32_t n=0, old=0;
+ for(int j=0;j<4;++j) {
+  const uint32_t *c=b+j*4; if(!c[3])continue;
+  const uint32_t age=ms-c[3]; if(static_cast<int32_t>(age)>=0 && age>old)old=age;
+  if(c[0]!=static_cast<uint32_t>(pg) || (c[1]&0xFFFFFF)!=(static_cast<uint32_t>(pg>>32)&0xFFFFFF))continue;
+  if(n<3){x[3+n*3]=c[1]>>24; x[4+n*3]=age; x[5+n*3]=c[2];} ++n;
+ }
+ x[12]=n; x[13]=old; x[14]=__atomic_load_n(&g15RelN,__ATOMIC_RELAXED);
 }
 static uint32_t g15HrC[2][4][128] {};   // v8h10
 static uint32_t g15HrR[2][4][64] {};
