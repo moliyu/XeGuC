@@ -575,11 +575,13 @@ static bool g15M3oOn() {static int v=-1; if(v<0)v=checkKernelArgument("-xeguc-mo
 static void *(*g15M3oWith)(void *accel) {};
 static void *g15M3oHw {};
 static uint32_t g15M3oSt[8] {};
+static uint32_t g15M3oAc[16] {};   // primeiras 16 mensagens: acao | (palavra 1 da mensagem & 0xFFFF) << 16
 static bool g15M3oLoadFw(void *igguc) {
  ++g15M3oSt[0];
  void *accel=igguc?*reinterpret_cast<void **>(static_cast<uint8_t *>(igguc)+0x10):nullptr;
  if(!g15M3oHw && g15M3oWith && accel)g15M3oHw=g15M3oWith(accel);
  g15M3oSt[1]=g15M3oHw?1:0;
+ SYSLOG("igfx","G15 modo3 oficial: loadFirmware #%u accel=%p IGHardwareGuC=%p",g15M3oSt[0],accel,g15M3oHw);
  IORegistryEntry::getRegistryRoot()->setProperty("G15M3Oficial",g15M3oSt,sizeof(g15M3oSt));
  return g15M3oHw!=nullptr;
 }
@@ -589,7 +591,13 @@ static bool g15M3oCanLoad(void *) {++g15M3oSt[6];return true;}
 static bool g15M3oSend(void *igguc,const void *msg,uint32_t flags,void *blk) {
  (void)igguc;
  const uint32_t a=msg?*static_cast<const uint16_t *>(msg):0xFFFFU;
- __atomic_add_fetch(&g15M3oSt[2],1,__ATOMIC_RELAXED);
+ const uint32_t n=__atomic_add_fetch(&g15M3oSt[2],1,__ATOMIC_RELAXED);
+ if(n<=16)g15M3oAc[n-1]=(a&0xFFFF)|(msg?static_cast<const uint32_t *>(msg)[1]<<16:0);
+ if(n<=48 || !(n&(n-1))) {   // o log sobrevive a um panic (log show do boot anterior); o IORegistry nao
+  const uint32_t *w=static_cast<const uint32_t *>(msg);
+  SYSLOG("igfx","G15 modo3 oficial: msg #%u acao %u flags %x bloco %d | %08x %08x %08x %08x",n,a,flags,blk?1:0,
+   w?w[0]:0,w?w[1]:0,w?w[2]:0,w?w[3]:0);
+ }
  g15M3oSt[3]=(a&0xFFFF)|(flags&0xFFFF0000U);
  if(a<32)__atomic_or_fetch(&g15M3oSt[4],1U<<a,__ATOMIC_RELAXED);
  if(blk)__atomic_add_fetch(&g15M3oSt[5],1,__ATOMIC_RELAXED);
@@ -2149,7 +2157,12 @@ static bool g15E4Tick() {
  // 10/12: prazo do IOAccelEventMachine2::waitForStamp (IOAcceleratorFamily2 0x1299c): 1 s, e se o stamp nao andou mais
  // (accel+0xCF0 - 1) s; vencido, devolve 0xE00002D6 e o finishEvent segue para o release_pte (unmap com trabalho em voo).
  // accel+0xDC8 = contador de deviceTerminated (faz a espera devolver sucesso). Publica os dois (so leitura).
- if(g15M3oOn())IORegistryEntry::getRegistryRoot()->setProperty("G15M3Oficial",g15M3oSt,sizeof(g15M3oSt));
+ if(g15M3oOn()) {
+  IORegistryEntry::getRegistryRoot()->setProperty("G15M3Oficial",g15M3oSt,sizeof(g15M3oSt));
+  static uint32_t vis[8] {};
+  if(memcmp(vis,g15M3oSt,sizeof(vis))) {memcpy(vis,g15M3oSt,sizeof(vis));
+   SYSLOG("igfx","G15 modo3 oficial: st %u %u %u %x %x %u %u",vis[0],vis[1],vis[2],vis[3],vis[4],vis[5],vis[6]);}
+ }
  if(g15E7Accel){uint32_t ac[2] {*reinterpret_cast<volatile uint32_t *>(g15E7Accel+0xCF0),*reinterpret_cast<volatile uint32_t *>(g15E7Accel+0xDC8)};
   IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70AccelWait",ac,sizeof(ac));}
  if(g15RelN)IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70Rel",g15RelSt,sizeof(g15RelSt));
@@ -4623,6 +4636,16 @@ static void g15E7Fire(thread_call_param_t,thread_call_param_t) {
 static mach_vm_address_t g15EvtTimeoutOrg {};
 static uint64_t g15EvtTimeoutWrap(void *self,uint64_t idx,uint64_t c,uint64_t d,uint64_t e,uint64_t f) {
  auto m=g15HangMmio;
+ // Passo 2, etapa 1 (10/12): o envio do IGGuC ainda nao chega ao GuC 70, entao o 1o eventTimeout e o fim esperado do
+ // teste. O log do kernel nao guarda as linhas do XeGuC e o IORegistry some no reboot: o panic leva os contadores.
+ // -xeguc-modo3-nopanic segue para a recuperacao normal (o WEX do modo3-oficial ja nao salta para 0 no halt).
+ if(g15M3oOn() && !checkKernelArgument("-xeguc-modo3-nopanic")) {
+  const uint32_t c000=m?*reinterpret_cast<volatile uint32_t *>(m+0xC000):0xFFFFFFFFU;
+  const uint32_t *a=g15M3oAc,*t=g15M3oSt;
+  panic("G15 modo3 oficial etapa 1: eventTimeout(%llu) | st load %u hw %u msgs %u ult %x mask %x bloco %u canLoad %u | "
+   "c000=%08x | acoes %x %x %x %x %x %x %x %x %x %x %x %x %x %x %x %x",idx,t[0],t[1],t[2],t[3],t[4],t[5],t[6],c000,
+   a[0],a[1],a[2],a[3],a[4],a[5],a[6],a[7],a[8],a[9],a[10],a[11],a[12],a[13],a[14],a[15]);
+ }
  if(m) {
   auto r=[&](uint32_t a){return *reinterpret_cast<volatile uint32_t *>(m+a);};
   auto w=[&](uint32_t a,uint32_t v){*reinterpret_cast<volatile uint32_t *>(m+a)=v;};
