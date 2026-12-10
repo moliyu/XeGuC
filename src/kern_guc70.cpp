@@ -563,6 +563,7 @@ SYSCTL_PROC(_debug,OID_AUTO,g15g70slpc_info,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LO
 // (+1 MB), 3 no anel (GGTT), 0 nenhum, 0xFF contexto sumido; 16/17 PDP0 (PML4) da imagem (baixo, alto), 18 RING_START
 // do motor no G2H (contexto que estava no motor), 19 reservado.
 static uint32_t g15E8CatLog[8*20+4] {};
+static uint32_t g15E8CatPp[8*16] {};   // 10/12: ver g15RelLog
 static volatile uint32_t g15E8CatN {}, g15E8CatDone {};
 // 8b captura (02/12): estado do motor salvo pelo PROPRIO GuC antes do reset (i915 intel_guc_capture). As listas de
 // registradores ficam no ADS (capture_global/class/instance, g15Ads70Build); a saida vai para a secao de captura do log
@@ -2108,6 +2109,7 @@ static bool g15E4Tick() {
  if(g15Slpc())IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70Slpc",g15SlpcSt,sizeof(g15SlpcSt));
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70Cls",g15E8Cls,sizeof(g15E8Cls));
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70Cat",g15E8CatLog,sizeof(g15E8CatLog));
+ IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70CatPp",g15E8CatPp,sizeof(g15E8CatPp));
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70SemW",g15SemW,sizeof(g15SemW));
  if(g15SLOn())g15SLSample();
  g15V8NoSerial();   // v8e
@@ -4040,7 +4042,46 @@ static void g15PpCopy(uint64_t pml4,uint64_t va,uint32_t *h) {
   got+=n; v+=n;
  }
  h[7]=got;
-} static uint32_t g15HrC[2][4][128] {};   // v8h10
+} // 10/12: registro dos (des)mapeamentos da Apple no PPGTT, para o CAT da fila FIFO (semaforo-stamps.md, "CAT da fila
+// FIFO"). IGHardwarePageTable::releaseRange (0x144ac; -> vtable+0x130 unmapRange, flushHardwareAfterGttUpdate) e
+// ::updateRange (0x14580), argumento IGAddressRange {q0, q1} (dtHookTrace recebe q1, q0, q0+q1-1: a ordem endereco/
+// tamanho nao foi confirmada, a busca testa as duas). Anel de 2048 x 6 dw: 0 ms, 1 tipo (0 release, 1 update) | pid << 8,
+// 2/3 q0, 4/5 q1. Liga com -xeguc-fifo ou -xeguc-relog. No CAT (g15E8CatResolve), G15Guc70CatPp = 8 x 16 dw (mesma
+// posicao do G15Guc70Cat): 0 estado da caminhada no PPGTT (g15PpWalk: 0 ok, 1..4 entrada ausente no nivel, 5 sem mapa,
+// 8 sem PML4, 0xFF sem contexto), 1/2 entrada final, 3 tipo | pid << 8 do evento mais novo que cobre a VA, 4 idade
+// (ms antes do CAT), 5..8 q0/q1 dele, 9 eventos que cobrem a VA no anel, 10 janela do anel (ms), 11 total de eventos,
+// 12 idade do release mais novo, 13 idade do update mais novo (0xFFFFFFFF nenhum), 14 releases no anel, 15 updates.
+static uint32_t g15RelLog[2048*6] {}; static volatile uint32_t g15RelN {};
+static mach_vm_address_t g15RelOrg {}, g15UpdOrg {};
+static bool g15RelOn() {static int on=-1; if(on<0)on=(g15M3On() || checkKernelArgument("-xeguc-relog"))?1:0; return on==1;}
+static void g15RelPut(uint32_t ty,const uint64_t *r) {
+ const uint32_t k=__atomic_fetch_add(&g15RelN,1,__ATOMIC_RELAXED); uint32_t *e=&g15RelLog[(k%2048)*6];
+ const int p=g15E4SelfPid?reinterpret_cast<int (*)()>(g15E4SelfPid)():0;
+ e[0]=static_cast<uint32_t>(g15E8Now()/1000000ULL); e[1]=ty|(static_cast<uint32_t>(p)<<8);
+ e[2]=static_cast<uint32_t>(r[0]); e[3]=static_cast<uint32_t>(r[0]>>32); e[4]=static_cast<uint32_t>(r[1]); e[5]=static_cast<uint32_t>(r[1]>>32);
+}
+static bool g15RelWrap(void *pt,const uint64_t *r) {g15RelPut(0,r); return FunctionCast(g15RelWrap,g15RelOrg)(pt,r);}
+static uint32_t g15UpdWrap(void *pt,const uint64_t *r,const void *mm) {
+ const uint32_t ok=FunctionCast(g15UpdWrap,g15UpdOrg)(pt,r,mm); g15RelPut(1,r); return ok;
+}
+static void g15RelFind(uint64_t va,uint32_t ms,uint32_t *x) {
+ const uint32_t n=__atomic_load_n(&g15RelN,__ATOMIC_ACQUIRE), m=n<2048?n:2048;
+ x[11]=n; x[12]=x[13]=x[4]=0xFFFFFFFFU;
+ for(uint32_t i=0;i<m;++i) {
+  const uint32_t *e=&g15RelLog[((n-1-i)%2048)*6];
+  const uint64_t q0=(static_cast<uint64_t>(e[3])<<32)|e[2], q1=(static_cast<uint64_t>(e[5])<<32)|e[4];
+  const uint32_t ty=e[1]&0xFF; ++x[14+(ty?1:0)];
+  if(i==m-1)x[10]=ms-e[0];
+  const bool hit=(q1<(1ULL<<40) && va>=q0 && va-q0<q1) || (q0<(1ULL<<40) && va>=q1 && va-q1<q0);
+  if(!hit)continue;
+  const uint32_t age=ms-e[0];
+  if(!x[9]){x[3]=e[1]; x[4]=age; x[5]=e[2]; x[6]=e[3]; x[7]=e[4]; x[8]=e[5];}
+  ++x[9];
+  if(ty && x[13]==0xFFFFFFFFU)x[13]=age;
+  if(!ty && x[12]==0xFFFFFFFFU)x[12]=age;
+ }
+}
+static uint32_t g15HrC[2][4][128] {};   // v8h10
 static uint32_t g15HrR[2][4][64] {};
 static uint32_t g15HrT[2][9] {};   // v8h18: 0 senha t0, 1 senha t1, 2 estado, 3 EXECLIST t1, 4 ACTHD t1, 5 HEAD t1, 6 EXECLIST t0, 7 ACTHD t0, 8 HEAD t0   // v8h16: anel inteiro (no motor: 0x100 antes do head; pendente: a partir do head)
 template<class R> static void g15HrSnap(R r,const uint32_t *ccid) {
@@ -4373,12 +4414,18 @@ static void g15E8CatResolve() {
   G15E4Ctx *e=nullptr;
   for(uint32_t i=0;i<g15E4TabN && !e;++i)if(g15E4Tab[i].st && g15E4Tab[i].id==c[0])e=&g15E4Tab[i];
   ++g15E8[45]; if((c[1]>>1)&3)++g15E8[47];
-  if(!e || !e->cpu){c[15]=0xFF;continue;}
+  if(!e || !e->cpu){c[15]=0xFF;g15E8CatPp[(k%8)*16]=0xFF;continue;}
   c[11]=e->pid;
+  { uint32_t *x=&g15E8CatPp[(k%8)*16]; bzero(x,16*4); x[0]=0xFF; }
   g15E7Flush(e->cpu+0x1000/4,0x40);
   c[12]=e->cpu[0x1024/4];
   for(uint32_t o=0x1008;o<0x1200;o+=8)if((e->cpu[o/4]&0xFFF)==0x270){c[16]=e->cpu[o/4+1];if(o>=0x1010 && (e->cpu[o/4-2]&0xFFF)==0x274)c[17]=e->cpu[o/4-1];break;}
   const uint64_t va=(static_cast<uint64_t>(c[3]&0xF)<<44)|(static_cast<uint64_t>(c[2])<<12);
+  {   // 10/12: a PTE agora e quem mexeu nessa VA por ultimo
+   uint32_t *x=&g15E8CatPp[(k%8)*16]; const uint64_t pml4=(static_cast<uint64_t>(c[17])<<32)|c[16]; uint64_t pte=0;
+   x[0]=pml4?g15PpWalk(pml4,va,pte):8; x[1]=static_cast<uint32_t>(pte); x[2]=static_cast<uint32_t>(pte>>32);
+   if(g15RelOn())g15RelFind(va,c[10],x);
+  }
   uint32_t cls=0;
   const uint64_t bba=(static_cast<uint64_t>(c[7]&0xFFFF)<<32)|c[6];
   if(bba && va>=(bba&~0xFFFULL) && va<bba+0x100000)cls=2;
@@ -4726,6 +4773,12 @@ __attribute__((noinline)) static void g15Sched4Diag(KernelPatcher &patcher,size_
   KernelPatcher::RouteRequest et("__ZN19IGAccelEventMachine12eventTimeoutEi",g15EvtTimeoutWrap,g15EvtTimeoutOrg);
   const bool ok=patcher.routeMultiple(index,&et,1,address,size);patcher.clearError();
   IORegistryEntry::getRegistryRoot()->setProperty("G15GucHangRouted",ok);
+ }
+ if(g15Guc70E4 && g15RelOn()) {   // 10/12: (des)mapeamentos do PPGTT para o CAT
+  KernelPatcher::RouteRequest rr[] {{"__ZN19IGHardwarePageTable12releaseRangeERK14IGAddressRange",g15RelWrap,g15RelOrg},
+   {"__ZN19IGHardwarePageTable11updateRangeERK14IGAddressRangePK16IGAccelMemoryMap",g15UpdWrap,g15UpdOrg}};
+  const bool ok=patcher.routeMultiple(index,rr,2,address,size);patcher.clearError();
+  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70RelPatch",ok?"Ready":"Failed");
  }
  if(g15Guc70E4 && g15V8hOn() && (g15V8hFastOn() || g15M3On())) {   // modo 3: a bomba acorda pelo stamp
   KernelPatcher::RouteRequest sig("__ZN16IntelAccelerator17signalStampUpdateERK8IGBitSetILm64EE",g15V8hSigStampWrap,g15V8hSigStampOrg);
