@@ -4742,7 +4742,7 @@ static uint64_t g15EvtTimeoutWrap(void *self,uint64_t idx,uint64_t c,uint64_t d,
   if(m3Panic) {   // modo 3 oficial (10/12 v2 da etapa 2): contadores + motores no N-esimo eventTimeout
    // v4: foto da fila (g15M3Shot) no texto: em voo = idx:valor esperado/slot agora/idade ms/pid; retidos =
    // idx:pid/trechos/idade ms/indices de outras esperas ainda nao cumpridas (mascara 0-31 | 32-63)
-   static char fq[900]; fq[0]=0;
+   static char fq[1400]; fq[0]=0;
    if(g15M3On()) {
     g15M3Shot();
     const uint32_t *o=g15M3Snap[(__atomic_load_n(&g15M3SnN,__ATOMIC_RELAXED)-1)&3];
@@ -4752,6 +4752,19 @@ static uint64_t g15EvtTimeoutWrap(void *self,uint64_t idx,uint64_t c,uint64_t d,
     L+=static_cast<size_t>(snprintf(fq+L,sizeof(fq)-L," | retidos %u:",o[3]));
     for(uint32_t q=0;q<o[3] && q<12 && L<sizeof(fq)-50;++q){const uint32_t *w=o+4+16*8+q*8;
      L+=static_cast<size_t>(snprintf(fq+L,sizeof(fq)-L," %x:%u/%u/%u/%x|%x",w[0],w[2],w[3],w[5],w[6],w[7]));}
+    // v6: em voo nao concluidos -> onde o anel da LRC parou (head/tail salvos e 4 dwords no head: se for
+    // MI_SEMAPHORE_WAIT 0x0e00900x, vem valor e endereco da espera)
+    L+=static_cast<size_t>(snprintf(fq+L,sizeof(fq)-L," | aneis:"));
+    for(uint32_t x=0,nn=0;x<64 && nn<6 && L<sizeof(fq)-70;++x) {
+     const auto &f=g15M3Fly[x]; if(!f.busy)continue;
+     uint32_t v=0; if(!f.nov && g15M3Slot(x,v) && XEGUCV8HFast::m3FlyDone(true,f.val,v))continue;
+     auto e=g15E4Find(f.hc); if(!e || !e->cpu)continue; ++nn;
+     g15E7Flush(e->cpu+0x1000/4,0x40);
+     const uint32_t hd=e->cpu[0x1014/4]&0x1FFFFC, tl=e->cpu[0x101C/4]&0x1FFFF8; uint32_t sz=0;
+     auto r=g15E7Ring(e,sz); uint32_t d[4] {};
+     if(r && sz){for(uint32_t k=0;k<4;++k)d[k]=r[((hd&(sz-1))/4+k)&(sz/4-1)];}
+     L+=static_cast<size_t>(snprintf(fq+L,sizeof(fq)-L," %x:c%x %x/%x %08x %x %x %x",x,e->cls,hd,tl,d[0],d[1],d[2],d[3]));
+    }
    }
    const uint32_t *t=g15M3oSt,*e=g15M3oEt,*a=g15M3oAc;
    const uint32_t rtype=*reinterpret_cast<volatile uint32_t *>(static_cast<uint8_t *>(self)+0x94);
