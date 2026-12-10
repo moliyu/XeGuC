@@ -3838,7 +3838,10 @@ static void g15M3Pump() {   // sob g15E4Lock
    uint64_t wm=0;
    if(s.parseOk && g15M3CrossOn() && !g15M3WaitsOk(s,wm)) {
     if(g15M3CrossSq[x]!=h.sq[0]){g15M3CrossSq[x]=h.sq[0]; g15M3CrossT[x]=now; ++g15M3St[7];}
-    if(now-g15M3CrossT[x]<100000000ULL){cm|=wm;continue;}
+    // 10/12: xeguc-modo3-crossms=N muda os 100 ms (0 = nunca vai antes da espera cumprida). Panic da v3 no modo 3:
+    // 10 saidas destas e o BCS preso num MI_SEMAPHORE_WAIT.
+    static uint64_t crossNs=~0ULL; if(crossNs==~0ULL){uint32_t ms=100;PE_parse_boot_argn("xeguc-modo3-crossms",&ms,sizeof(ms));crossNs=ms?ms*1000000ULL:~1ULL;}
+    if(now-g15M3CrossT[x]<crossNs){cm|=wm;continue;}
     ++g15M3St[8];   // 100 ms: vai assim mesmo (o GuC preempta pelo tempo)
    }
    g15V8hGo(e,to,now-h.t0); ++g15M3St[3]; ++g15V8HSt[2];
@@ -4729,15 +4732,28 @@ static uint64_t g15EvtTimeoutWrap(void *self,uint64_t idx,uint64_t c,uint64_t d,
   for(int i=0;i<3;++i)for(int j=0;j<9;++j)rec[3+i*9+j]=v[i][j];
   IORegistryEntry::getRegistryRoot()->setProperty("G15GucHang",rec,sizeof(rec));
   if(m3Panic) {   // modo 3 oficial (10/12 v2 da etapa 2): contadores + motores no N-esimo eventTimeout
+   // v4: foto da fila (g15M3Shot) no texto: em voo = idx:valor esperado/slot agora/idade ms/pid; retidos =
+   // idx:pid/trechos/idade ms/indices de outras esperas ainda nao cumpridas (mascara 0-31 | 32-63)
+   static char fq[900]; fq[0]=0;
+   if(g15M3On()) {
+    g15M3Shot();
+    const uint32_t *o=g15M3Snap[(__atomic_load_n(&g15M3SnN,__ATOMIC_RELAXED)-1)&3];
+    size_t L=static_cast<size_t>(snprintf(fq,sizeof(fq),"voo %u:",o[2]));
+    for(uint32_t q=0;q<o[2] && q<10 && L<sizeof(fq)-40;++q){const uint32_t *w=o+4+q*8;
+     L+=static_cast<size_t>(snprintf(fq+L,sizeof(fq)-L," %x:%x/%x/%u/%u",w[0],w[2],w[3],w[4],w[7]));}
+    L+=static_cast<size_t>(snprintf(fq+L,sizeof(fq)-L," | retidos %u:",o[3]));
+    for(uint32_t q=0;q<o[3] && q<12 && L<sizeof(fq)-50;++q){const uint32_t *w=o+4+16*8+q*8;
+     L+=static_cast<size_t>(snprintf(fq+L,sizeof(fq)-L," %x:%u/%u/%u/%x|%x",w[0],w[2],w[3],w[5],w[6],w[7]));}
+   }
    const uint32_t *t=g15M3oSt,*e=g15M3oEt,*a=g15M3oAc;
    const uint32_t rtype=*reinterpret_cast<volatile uint32_t *>(static_cast<uint8_t *>(self)+0x94);
    panic("G15 modo3 etapa 2: eventTimeout #%u idx %u tipo %u | msgs %u mask %x push %u desc %u ult %x cleanup %u | E4 envios %u"
     " ids %u | et %x %x %x %x %x %x %x %x | c000=%08x dw0=%08x | RCS h=%x t=%x acthd=%x ipehr=%08x idone=%08x bb=%x els=%08x:%08x"
     " | BCS h=%x t=%x acthd=%x ipehr=%08x | VCS h=%x t=%x acthd=%x ipehr=%08x | FAULT %08x tlb=%08x:%08x | BCS esr=%08x eir=%08x"
-    " | fila retidos %u soltos %u voo %u 5s %u maior %u cross %u/%u | msgs %x %x %x %x %x %x %x %x",t[7],static_cast<unsigned>(idx),rtype,t[2],t[4],t[8],t[9],t[10],t[11],g15E4St[0],g15E4St[1],
+    " | fila retidos %u soltos %u voo %u 5s %u maior %u cross %u/%u | msgs %x %x %x %x %x %x %x %x | %s",t[7],static_cast<unsigned>(idx),rtype,t[2],t[4],t[8],t[9],t[10],t[11],g15E4St[0],g15E4St[1],
     e[0],e[1],e[2],e[3],e[4],e[5],e[6],e[7],guc,dw0,v[0][0],v[0][1],v[0][2],v[0][3],v[0][4],v[0][5],v[0][7],v[0][8],
     v[1][0],v[1][1],v[1][2],v[1][3],v[2][0],v[2][1],v[2][2],v[2][3],flt,fd0,fd1,bes,bei,
-    g15M3St[1],g15M3St[3],g15M3St[4],g15M3St[10],g15M3St[13],g15M3St[7],g15M3St[8],a[8],a[9],a[10],a[11],a[12],a[13],a[14],a[15]);
+    g15M3St[1],g15M3St[3],g15M3St[4],g15M3St[10],g15M3St[13],g15M3St[7],g15M3St[8],a[8],a[9],a[10],a[11],a[12],a[13],a[14],a[15],fq);
   }
   // GuC 70 (etapa 5 v3): mesmo panic, mas com o estado do envio 70 (contadores, G2H, CTB, semaforos, CCID)
   // Etapa 7: sem -wex-g15-guc70-hangpanic o timeout vira recuperacao. No escalonador 4 o eventTimeout da Apple nao faz
