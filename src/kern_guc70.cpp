@@ -353,7 +353,11 @@ static bool g15E7HtFixOn() {static int v=-1;if(v<0){v=checkKernelArgument("-xegu
 // -xeguc-fifo = sem serializeSubmission + fila FIFO por indice no host (corpo depois do g15V8hFire). v3 (10/12): o SCI0
 // nao vem mais junto (quebra o display no modo 4: IGScheduler4::signalDisplayStampUpdate vazio, docs/engenharia/
 // igguc-interface.md); com o layout SCI o indice e um por motor e a fila e unica por motor. -xeguc-fifo-sci0 junta o SCI0.
-static bool g15M3On() {static int v=-1;if(v<0)v=checkKernelArgument("-xeguc-fifo")?1:0;return v!=0;}
+// 10/12 (passo 2, etapa 2 v3): no modo 3 oficial (-xeguc-modo3) a fila FIFO por indice liga por padrao: e o papel da
+// fila do firmware da Apple (um item por vez por indice, na ordem do push). Aqui o indice e por tarefa (o do bind), nao
+// um por motor como no passo 1. -xeguc-modo3-nofifo desliga (como a etapa 2 v1).
+static bool g15M3On() {static int v=-1;if(v<0)v=(checkKernelArgument("-xeguc-fifo") ||
+ (checkKernelArgument("-xeguc-modo3") && !checkKernelArgument("-xeguc-modo3-nofifo")))?1:0;return v!=0;}
 static bool g15M3Try(struct G15E4Ctx *e,uint32_t from,uint32_t tail);
 static void g15M3Pump();
 static void g15M3FlyClear();
@@ -4728,9 +4732,10 @@ static uint64_t g15EvtTimeoutWrap(void *self,uint64_t idx,uint64_t c,uint64_t d,
    panic("G15 modo3 etapa 2: eventTimeout #%u idx %u tipo %u | msgs %u mask %x push %u desc %u ult %x cleanup %u | E4 envios %u"
     " ids %u | et %x %x %x %x %x %x %x %x | c000=%08x dw0=%08x | RCS h=%x t=%x acthd=%x ipehr=%08x idone=%08x bb=%x els=%08x:%08x"
     " | BCS h=%x t=%x acthd=%x ipehr=%08x | VCS h=%x t=%x acthd=%x ipehr=%08x | FAULT %08x tlb=%08x:%08x | BCS esr=%08x eir=%08x"
-    " | msgs %x %x %x %x %x %x %x %x",t[7],static_cast<unsigned>(idx),rtype,t[2],t[4],t[8],t[9],t[10],t[11],g15E4St[0],g15E4St[1],
+    " | fila retidos %u soltos %u voo %u 5s %u maior %u cross %u/%u | msgs %x %x %x %x %x %x %x %x",t[7],static_cast<unsigned>(idx),rtype,t[2],t[4],t[8],t[9],t[10],t[11],g15E4St[0],g15E4St[1],
     e[0],e[1],e[2],e[3],e[4],e[5],e[6],e[7],guc,dw0,v[0][0],v[0][1],v[0][2],v[0][3],v[0][4],v[0][5],v[0][7],v[0][8],
-    v[1][0],v[1][1],v[1][2],v[1][3],v[2][0],v[2][1],v[2][2],v[2][3],flt,fd0,fd1,bes,bei,a[8],a[9],a[10],a[11],a[12],a[13],a[14],a[15]);
+    v[1][0],v[1][1],v[1][2],v[1][3],v[2][0],v[2][1],v[2][2],v[2][3],flt,fd0,fd1,bes,bei,
+    g15M3St[1],g15M3St[3],g15M3St[4],g15M3St[10],g15M3St[13],g15M3St[7],g15M3St[8],a[8],a[9],a[10],a[11],a[12],a[13],a[14],a[15]);
   }
   // GuC 70 (etapa 5 v3): mesmo panic, mas com o estado do envio 70 (contadores, G2H, CTB, semaforos, CCID)
   // Etapa 7: sem -wex-g15-guc70-hangpanic o timeout vira recuperacao. No escalonador 4 o eventTimeout da Apple nao faz
