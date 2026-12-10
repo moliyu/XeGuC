@@ -93,8 +93,8 @@ static void g15GucBootSanitize(IOPCIDevice *pci) {
  if(m) {
   auto r=[&](uint32_t a){return *reinterpret_cast<volatile uint32_t *>(m+a);};
   auto w=[&](uint32_t a,uint32_t v){*reinterpret_cast<volatile uint32_t *>(m+a)=v;(void)*reinterpret_cast<volatile uint32_t *>(m+a);};
-  w(0xA188,0x00010001);                                   // FORCEWAKE_GT
-  bool ack=false; for(unsigned i=0;i<500 && !ack;++i){ack=r(0x130044)&1;if(!ack)IODelay(100);}
+  w(0xA188,0x02000200);                                   // FORCEWAKE_GT, bit 9 (mapa-donos: o 0 e do framebuffer)
+  bool ack=false; for(unsigned i=0;i<500 && !ack;++i){ack=r(0x130044)&0x200;if(!ack)IODelay(100);}
   rec[9]=ack;
   rec[1]=r(0xC000);rec[2]=r(0xC340);rec[3]=r(0xC050);rec[4]=r(0x190010);rec[5]=r(0x2034);rec[6]=r(0x22034);
   const bool alive=rec[1]!=~0U && (((rec[1]>>8)&0xFF) || (rec[1]&0xFE));
@@ -104,7 +104,7 @@ static void g15GucBootSanitize(IOPCIDevice *pci) {
    for(unsigned i=0;i<5000 && (r(0x941C)&(1U<<3));++i)IODelay(100);
    rec[7]=r(0x941C);rec[8]=r(0xC000);rec[0]=2;
   }
-  w(0xA188,0x00010000);
+  w(0xA188,0x02000000);
   map->release();
  }
  IORegistryEntry::getRegistryRoot()->setProperty("G15GucBoot",rec,sizeof(rec));
@@ -161,7 +161,7 @@ static void g15Guc70CtbTest(char *out,size_t n) {
  auto w=[&](uint32_t a,uint32_t v){*reinterpret_cast<volatile uint32_t *>(m+a)=v;};
  auto fl=[&](uint32_t dwOff,uint32_t dws){for(uint32_t i=0;i<dws;i+=16)g15Clf(c+dwOff+i);__asm__ volatile("mfence":::"memory");};
  // forcewake GT (SOFT_SCRATCH e o aviso estao no dominio GT)
- w(0xA188,0x00010001); uint32_t fw=0; for(int i=0;i<1000 && !((fw=r(0x130044))&1);++i)IODelay(10);
+ w(0xA188,0x02000200); uint32_t fw=0; for(int i=0;i<1000 && !((fw=r(0x130044))&0x200);++i)IODelay(10);   // bit 9
  const uint32_t dw1a=r(0x19001C),sgE=r(0x190038),sgM=r(0x1900E8);
  // envio MMIO (intel_guc_send_mmio): devolve o cabecalho da resposta; us = espera
  auto mmio=[&](const uint32_t *q,uint32_t len,uint32_t &us)->uint32_t {
@@ -199,6 +199,7 @@ static void g15Guc70CtbTest(char *out,size_t n) {
   h2=dG2[1]; dG2[0]=h2; fl(0x800/4,1);   // consome (head = tail)
   dw1b=r(0x19001C);
  }
+ w(0xA188,0x02000000);   // solta o bit 9 (antes ficava o 0, do framebuffer, preso)
  fl(0,1); fl(0x800/4,1);
  for(int i=0;i<3;++i){hd[i]=c[i];gd[i]=c[0x800/4+i];}
  // sucesso = cabecalho CT com o nosso fence e HXG da GuC com RESPONSE_SUCCESS (data0 = KLVs aplicados)
@@ -520,19 +521,19 @@ static void g15SlpcStart(volatile uint8_t *m) {
   g15SlpcFlush(); s[10]=p[32]; s[11]=p[33];
  }
  if(!checkKernelArgument("-wex-g15-guc70-slpc-noarat")) {
-  *reinterpret_cast<volatile uint32_t *>(m+0xA188)=0x00200020;
-  for(int i=0;i<500 && !(r(0x130044)&0x20);++i)IODelay(10);
+  *reinterpret_cast<volatile uint32_t *>(m+0xA188)=0x10001000;
+  for(int i=0;i<500 && !(r(0x130044)&0x1000);++i)IODelay(10);
   const uint32_t v=r(0xA168); s[12]=v;
   *reinterpret_cast<volatile uint32_t *>(m+0xA168)=v&~0x200U; s[13]=r(0xA168);
-  *reinterpret_cast<volatile uint32_t *>(m+0xA188)=0x00200000;
+  *reinterpret_cast<volatile uint32_t *>(m+0xA188)=0x10000000;
  }
  if(g15GucRc()) {   // GuCRC: RC6 pelo firmware
   auto &g=g15GucRcSt; ++g[0];
-  *reinterpret_cast<volatile uint32_t *>(m+0xA188)=0x00200020;
-  for(int i=0;i<500 && !(r(0x130044)&0x20);++i)IODelay(10);
+  *reinterpret_cast<volatile uint32_t *>(m+0xA188)=0x10001000;
+  for(int i=0;i<500 && !(r(0x130044)&0x1000);++i)IODelay(10);
   const uint32_t v=r(0xA090); g[2]=v;
   *reinterpret_cast<volatile uint32_t *>(m+0xA090)=v&~0x88000000U; g[3]=r(0xA090);
-  *reinterpret_cast<volatile uint32_t *>(m+0xA188)=0x00200000;
+  *reinterpret_cast<volatile uint32_t *>(m+0xA188)=0x10000000;
   const uint32_t a[2] {0x3004,1}; uint32_t resp[4] {},us=0;
   g15Trace(4,1,0x3004,1);
   g[1]=g15Ct70Send(a,2,resp,us);
@@ -656,10 +657,10 @@ static bool g15Ct70Up() {
  auto m=g15HangMmio; auto c=g15Guc70CtbVa; auto &u=g15Ct70Up_;
  if(!m || !c)return false;
  auto r=[&](uint32_t a){return *reinterpret_cast<volatile uint32_t *>(m+a);};
- // Etapa 5: forcewake GT so em volta do envio MMIO (SOFT_SCRATCH), num bit proprio (5) para nao mexer no da Apple;
+ // Etapa 5: forcewake GT so em volta do envio MMIO (SOFT_SCRATCH), num bit proprio (11; era 5) para nao mexer no da Apple;
  // o CTB e a campainha 0x1901F0 nao precisam (como o xe). -wex-g15-guc70-fwpreso volta ao bit 0 preso da etapa 4.
  const bool fwKeep=checkKernelArgument("-wex-g15-guc70-fwpreso");
- const uint32_t fwBit=fwKeep?1U:0x20U;
+ const uint32_t fwBit=fwKeep?1U:0x800U;   // bit 11 (o 5 e do g15E6RpsFire; mapa-donos)
  *reinterpret_cast<volatile uint32_t *>(m+0xA188)=(fwBit<<16)|fwBit;
  uint32_t fw=0; for(int i=0;i<1000 && !((fw=r(0x130044))&fwBit);++i)IODelay(10);
  u[1]=fw;
@@ -1442,8 +1443,8 @@ static void g15PsmiApply(bool check) {
  auto r=[&](uint32_t a){return *reinterpret_cast<volatile uint32_t *>(m+a);};
  auto w=[&](uint32_t a,uint32_t v){*reinterpret_cast<volatile uint32_t *>(m+a)=v;};
  static const uint32_t fwr[4] {0xA188,0xA278,0xA540,0xA560}, fwa[4] {0x130044,0xD84,0xD50,0xD70};
- for(auto f:fwr)w(f,0x00400040);
- for(int k=0;k<4;++k)for(int i=0;i<500 && !(r(fwa[k])&0x40);++i)IODelay(10);
+ for(auto f:fwr)w(f,0x20002000);
+ for(int k=0;k<4;++k)for(int i=0;i<500 && !(r(fwa[k])&0x2000);++i)IODelay(10);
  if(!check) {   // v8h19: como o i915/Xe com GuC (start_engine / intel_engine_set_hwsp_writemask) em cada carga do GuC
   if(g15EngOn<0){g15EngOn=(checkKernelArgument("-wex-g15-guc70-noringmode")?0:1)|(checkKernelArgument("-wex-g15-guc70-nohwstam")?0:2);}
   static const uint32_t eb[4] {0x2000,0x22000,0x1C0000,0x1C8000};
@@ -1478,7 +1479,7 @@ static void g15PsmiApply(bool check) {
   g15Mocs[108]=r(0x4030); g15Mocs[109]=r(0xD84); g15Mocs[110]=r(0x2050); g15Mocs[111]=r(0x9800);
   g15MocsN=1;
  }
- for(auto f:fwr)w(f,0x00400000);
+ for(auto f:fwr)w(f,0x20000000);
  g15PsmiOk=(v&0x1080)==0x1080 && (!g15GsyOn || (g15GsyG[2]&4));
 }
 // Imagem do contexto: o PRM TGL vol. 8 lista RC_PSMI_CONTROL (0x50) no estado salvo do CS; se a imagem da Apple tiver o par
@@ -2497,15 +2498,15 @@ static void g15GucGtWaNow(volatile uint8_t *m) {
  if(!m || checkKernelArgument("-wex-g15-gtwa-off"))return;
  auto r=[&](uint32_t a){return *reinterpret_cast<volatile uint32_t *>(m+a);};
  auto w=[&](uint32_t a,uint32_t v){*reinterpret_cast<volatile uint32_t *>(m+a)=v;(void)*reinterpret_cast<volatile uint32_t *>(m+a);};
- w(0xA278,0x00010001);
- bool fw=false;for(unsigned i=0;i<500 && !fw;++i){fw=r(0xD84)&1;if(!fw)IODelay(100);}
+ w(0xA278,0x02000200);   // bit 9 (o 0 e do framebuffer)
+ bool fw=false;for(unsigned i=0;i<500 && !fw;++i){fw=r(0xD84)&0x200;if(!fw)IODelay(100);}
  const uint32_t ff=r(0x20A0); if(ff!=~0U)w(0x20A0,ff|(1U<<19));
  const uint32_t sel=r(0xFDC); if(sel!=~0U)w(0xFDC,sel|0x80000000U);
  w(0xE4F4,(1U<<24)|(1U<<8)); w(0xE48C,(1U<<25)|(1U<<9)); w(0xE18C,(1U<<31)|(1U<<15));
  if(sel!=~0U)w(0xFDC,sel);
  uint32_t g[5] {static_cast<uint32_t>(fw),r(0x20A0),r(0xE4F4),r(0xE48C),r(0xE18C)};
  IORegistryEntry::getRegistryRoot()->setProperty("G15GucGtWa",g,sizeof(g));
- w(0xA278,0x00010000);
+ w(0xA278,0x02000000);
 }
 template <size_t I> static uint64_t g15TrWrap(uint64_t a,uint64_t b,uint64_t c,uint64_t d,uint64_t e,uint64_t f) {
  const uint32_t n=__atomic_add_fetch(&g15TrSeen[I],1,__ATOMIC_RELAXED);
@@ -4587,8 +4588,9 @@ static uint64_t g15EvtTimeoutWrap(void *self,uint64_t idx,uint64_t c,uint64_t d,
  if(m) {
   auto r=[&](uint32_t a){return *reinterpret_cast<volatile uint32_t *>(m+a);};
   auto w=[&](uint32_t a,uint32_t v){*reinterpret_cast<volatile uint32_t *>(m+a)=v;};
-  // etapa 7: no modo 70 sem panic o forcewake e num bit proprio (7) e solto no fim (o bit 0 e da Apple)
-  const uint32_t fwb=(g15Guc70E4 && !g15E7HangPanic())?0x80U:0x1U;
+  // etapa 7: no modo 70 sem panic o forcewake e num bit proprio e solto no fim. Era 7, que e o do semkick/IECP do WEX
+  // (~4 voltas/s); no panic tambem 10 (o 0 e do framebuffer; docs/engenharia/mapa-donos.md).
+  const uint32_t fwb=g15Guc70E4?0x400U:0x1U;   // fora do modo 70 fica como antes (nao solta)
   w(0xA188,(fwb<<16)|fwb);w(0xA278,(fwb<<16)|fwb);w(0xA540,(fwb<<16)|fwb);w(0xA560,(fwb<<16)|fwb);IODelay(200);
   struct E{const char *n;uint32_t b;};
   static const E eng[] {{"RCS",0x2000},{"BCS",0x22000},{"VCS",0x1C0000}};
