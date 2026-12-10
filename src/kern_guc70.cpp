@@ -570,11 +570,13 @@ static uint8_t *g15E7Accel {};
 // GuC 70 que o XeGuC ja engancha) e o IGGuC::sendHostToGucMessage vira stub (sucesso, sem chamar o bloco nem tocar no
 // 0xC180/0x1901F0): so conta as acoes. Sem envio de trabalho ainda (IGGuC::push e a etapa 2).
 // G15M3Oficial: 0 chamadas do loadFirmware, 1 IGHardwareGuC criado, 2 mensagens, 3 ultima acao | flags<<16 (alto),
-// 4 mascara das acoes vistas (bit = acao), 5 chamadas com bloco, 6 chamadas do canLoadFirmware, 7 eventTimeouts.
+// 4 mascara das acoes vistas (bit = acao), 5 chamadas com bloco, 6 chamadas do canLoadFirmware, 7 eventTimeouts,
+// 8 push (etapa 2), 9 push descartado (sem IGHardwareGuC/E4), 10 ultimo push: indice | cs << 8 | id da tabela << 16,
+// 11 cleanupSharedPrivateData.
 static bool g15M3oOn() {static int v=-1; if(v<0)v=checkKernelArgument("-xeguc-modo3")?1:0; return v==1;}
 static void *(*g15M3oWith)(void *accel) {};
 static void *g15M3oHw {};
-static uint32_t g15M3oSt[8] {};
+static uint32_t g15M3oSt[12] {};
 static uint32_t g15M3oAc[16] {};   // primeiras 16 mensagens: palavra 0 (acao | argumento << 16)
 static uint32_t g15M3oEt[8] {};    // primeiros 8 eventTimeout: indice | (ms desde o boot / 100) << 8
 static bool g15M3oLoadFw(void *igguc) {
@@ -927,6 +929,34 @@ static void (*g15E4InvTlb)(void *) {};
 // etapa 5: 21 interrupcoes G2H, 22 FAST_REQUEST, 23 enables FAST pendentes (agora), 24 isGuCIdle, 25 isGuCIdle = ocupado,
 // 26 isContextIdle, 27 GUC_SG_INTR_ENABLE, 28 GUC_SG_INTR_MASK, 29 FORCEWAKE_ACK_GT, 30 FORCEWAKE_GT, 31 G2H lido pela vigia
 static uint32_t g15E4St[32] {};
+// Etapa 2 (10/12): IGGuC::push(ctx, tail, a3, b1, b2) = IGScheduler4::push sobre o g15M3oHw: indice de stamp do canal
+// (ctx+0xb8 -> +0x20; 0 se accel+0x1190 & 0x18000 == 0x8000), id da tabela do IGHardwareGuC (hw+0x30[indice] se
+// indice < hw+0x28, senao 0x400), descritor ctx+0x89, motor ctx+0x6c, r9 = canal+0x130 -> +0x44, cauda = arg2 ->
+// g15E4Submit (o mesmo envio do modo 4; registra o contexto no 1o envio). O original grava o item na fila da Apple
+// (IGWorkQueueAk), marca o acesso do buffer da fila (accel+0x380 vtable 0x1d0) e toca o doorbell: tudo so do firmware
+// da Apple. Devolve true como o original.
+static uint64_t g15E4Submit(void *,uint32_t uk,const uint32_t *desc,uint32_t cs,uint32_t r8,uint32_t r9,uint32_t tail);
+static bool g15M3oPush(void *igguc,uint8_t *ctx,uint32_t tail,uint32_t,bool,bool) {
+ auto hw=static_cast<uint8_t *>(g15M3oHw);
+ auto accel=igguc?*reinterpret_cast<uint8_t **>(static_cast<uint8_t *>(igguc)+0x10):nullptr;
+ auto ch=ctx?*reinterpret_cast<uint8_t **>(ctx+0xb8):nullptr;
+ if(!hw || !accel || !ch || !g15Guc70E4){__atomic_add_fetch(&g15M3oSt[9],1,__ATOMIC_RELAXED);return true;}
+ const uint32_t idx=*reinterpret_cast<uint32_t *>(ch+0x20);
+ const uint32_t sel=(*reinterpret_cast<uint32_t *>(accel+0x1190)&0x18000)==0x8000?0:idx;
+ const uint32_t uk=sel<*reinterpret_cast<uint32_t *>(hw+0x28)?(*reinterpret_cast<uint32_t **>(hw+0x30))[sel]:0x400;
+ const uint32_t cs=ctx[0x6c];
+ auto q=*reinterpret_cast<uint8_t **>(ch+0x130);
+ const uint32_t r9=q?*reinterpret_cast<uint32_t *>(q+0x44):0;
+ __atomic_add_fetch(&g15M3oSt[8],1,__ATOMIC_RELAXED);
+ g15M3oSt[10]=(idx&0xFF)|(cs&0xFF)<<8|(uk&0xFFFF)<<16;
+ g15E4Submit(hw,uk,reinterpret_cast<const uint32_t *>(ctx+0x89),cs,idx,r9,tail);
+ return true;
+}
+static void g15E4FreeHw(void *guc,const uint8_t *hc);
+static void g15M3oCleanup(void *,const uint8_t *hc) {
+ __atomic_add_fetch(&g15M3oSt[11],1,__ATOMIC_RELAXED);
+ if(g15M3oHw && g15Guc70E4)g15E4FreeHw(g15M3oHw,hc);
+}
 static volatile uint32_t *g15E4LastLrc {};
 static uint64_t g15E4LastHc {};
 static uint32_t g15E4Home(uint64_t hc) {return static_cast<uint32_t>(((hc>>4)*0x9E3779B97F4A7C15ULL)>>51)&(g15E4TabN-1);}
@@ -1908,8 +1938,12 @@ static bool g15GcIdle(void *,const uint8_t *hc) {
  if(idle)++g15GcIdleSt[1];
  return idle;
 }
+static void g15E4FreeHw(void *guc,const uint8_t *hc);
 static void g15E4Free(void *sched,const uint8_t *hc) {
- void *guc=sched?*reinterpret_cast<void *const *>(static_cast<const uint8_t *>(sched)+0x488):nullptr;
+ g15E4FreeHw(sched?*reinterpret_cast<void *const *>(static_cast<const uint8_t *>(sched)+0x488):nullptr,hc);
+}
+// tambem do modo 3 oficial (IGGuC::cleanupSharedPrivateData), onde o IGHardwareGuC e o g15M3oHw e nao o sched+0x488
+static void g15E4FreeHw(void *guc,const uint8_t *hc) {
  if(guc && g15E4InvTlb)g15E4InvTlb(guc);
  if(guc && hc && g15E4Detach){g15E4Detach(guc,hc+0x89);++g15E4DetachN;}
  IOLockLock(g15E4Lock);
@@ -4648,9 +4682,10 @@ static uint64_t g15EvtTimeoutWrap(void *self,uint64_t idx,uint64_t c,uint64_t d,
   if(lim && k>=lim) {
    const uint32_t c000=m?*reinterpret_cast<volatile uint32_t *>(m+0xC000):0xFFFFFFFFU;
    const uint32_t *a=g15M3oAc,*t=g15M3oSt,*e=g15M3oEt;
-   panic("G15 modo3 oficial etapa 1 v3: eventTimeout #%u | st load %u hw %u msgs %u ult %x mask %x bloco %u canLoad %u | "
-    "c000=%08x | et %x %x %x %x %x %x %x %x | msgs %x %x %x %x %x %x %x %x %x %x %x %x %x %x %x %x",k,t[0],t[1],t[2],t[3],
-    t[4],t[5],t[6],c000,e[0],e[1],e[2],e[3],e[4],e[5],e[6],e[7],
+   panic("G15 modo3 oficial etapa 2: eventTimeout #%u | st load %u hw %u msgs %u ult %x mask %x bloco %u canLoad %u | "
+    "push %u desc %u ult %x cleanup %u | E4 envios %u ids %u | c000=%08x | et %x %x %x %x %x %x %x %x | "
+    "msgs %x %x %x %x %x %x %x %x %x %x %x %x %x %x %x %x",k,t[0],t[1],t[2],t[3],t[4],t[5],t[6],t[8],t[9],t[10],t[11],
+    g15E4St[0],g15E4St[1],c000,e[0],e[1],e[2],e[3],e[4],e[5],e[6],e[7],
     a[0],a[1],a[2],a[3],a[4],a[5],a[6],a[7],a[8],a[9],a[10],a[11],a[12],a[13],a[14],a[15]);
   }
  }
@@ -4895,8 +4930,10 @@ __attribute__((noinline)) static void g15Sched4Diag(KernelPatcher &patcher,size_
   patcher.clearError();
   KernelPatcher::RouteRequest rq[] {{"__ZN5IGGuC12loadFirmwareEv",g15M3oLoadFw},
    {"__ZN5IGGuC20sendHostToGucMessageEPK18IGHostToGucMessagejU13block_pointerFvvE",g15M3oSend},
-   {"__ZN5IGGuC15canLoadFirmwareEP22IOGraphicsAccelerator2",g15M3oCanLoad}};
-  const bool ok=g15M3oWith && patcher.routeMultiple(index,rq,3,address,size);patcher.clearError();
+   {"__ZN5IGGuC15canLoadFirmwareEP22IOGraphicsAccelerator2",g15M3oCanLoad},
+   {"__ZN5IGGuC4pushEP17IGHardwareContextjjbb",g15M3oPush},   // etapa 2
+   {"__ZN5IGGuC24cleanupSharedPrivateDataEP17IGHardwareContext",g15M3oCleanup}};
+  const bool ok=g15M3oWith && patcher.routeMultiple(index,rq,arrsize(rq),address,size);patcher.clearError();
   IORegistryEntry::getRegistryRoot()->setProperty("G15M3OficialPatch",ok?"Ready":"Failed");
  }   // base real do AppleIntelTGLGraphics (vigia: deslocamento do kASLR)
  if(g15Guc70E4 && g15RelOn()) {   // 10/12: (des)mapeamentos do PPGTT para o CAT
