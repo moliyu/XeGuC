@@ -564,6 +564,7 @@ SYSCTL_PROC(_debug,OID_AUTO,g15g70slpc_info,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LO
 // do motor no G2H (contexto que estava no motor), 19 reservado.
 static uint32_t g15E8CatLog[8*20+4] {};
 static uint32_t g15E8CatPp[8*16] {};   // 10/12: ver g15RelLog
+static uint32_t g15E8CatUn[8*16] {};   // 10/12 v5: ver g15UnLog
 static uint32_t g15RelLog[2048*8] {}; static volatile uint32_t g15RelN {}; static uint32_t g15RelSt[4] {};
 static volatile uint32_t g15E8CatN {}, g15E8CatDone {};
 // 8b captura (02/12): estado do motor salvo pelo PROPRIO GuC antes do reset (i915 intel_guc_capture). As listas de
@@ -2111,6 +2112,7 @@ static bool g15E4Tick() {
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70Cls",g15E8Cls,sizeof(g15E8Cls));
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70Cat",g15E8CatLog,sizeof(g15E8CatLog));
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70CatPp",g15E8CatPp,sizeof(g15E8CatPp));
+ IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70CatUn",g15E8CatUn,sizeof(g15E8CatUn));
  if(g15RelN)IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70Rel",g15RelSt,sizeof(g15RelSt));
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70SemW",g15SemW,sizeof(g15SemW));
  if(g15SLOn())g15SLSample();
@@ -4065,7 +4067,27 @@ static void g15RelPut(uint32_t ty,const void *pt,const uint64_t *r,uint64_t a,ui
  e[5]=static_cast<uint32_t>(reinterpret_cast<uintptr_t>(pt)); e[6]=static_cast<uint32_t>(a); e[7]=static_cast<uint32_t>(b);
  g15RelPgPut(ty|((e[1]>>8)<<4),pt,r,e[0]);   // v4: pid junto (20 bits)
 }
-static uint64_t g15RelUnmap(void *pt,const uint64_t *r) {g15RelPut(0,pt,r,0,0); return FunctionCast(g15RelUnmap,g15RelOrg[0])(pt,r);}
+// v5 (10/12 10:17): o unmap da pagina do CAT veio 2-5 ms antes, de thread do kernel (pid 0). Anel so de unmap (~70/s,
+// cobre ~1 min), 4096 x 16 dw: 0 ms, 1 pid, 2/3 inicio, 4 tamanho, 5 slot do indice 0, 6 slot do indice 2, 7 reservado,
+// 8..15 = 4 enderecos de retorno (pilha pelo rbp; o 1o e quem chamou o unmapRange). No CAT, G15Guc70CatUn = 8 x 16 dw
+// (mesma posicao do G15Guc70Cat) = copia do unmap mais novo antes do CAT que cobre a VA (dw 7 = idade em ms; zeros: nenhum).
+static uint32_t g15UnLog[4096*16] {}; static volatile uint32_t g15UnN {};
+static void g15UnPut(const uint64_t *r) {
+ const uint32_t k=__atomic_fetch_add(&g15UnN,1,__ATOMIC_RELAXED); uint32_t *e=&g15UnLog[(k%4096)*16];
+ e[0]=static_cast<uint32_t>(g15E8Now()/1000000ULL); e[1]=g15E4SelfPid?static_cast<uint32_t>(reinterpret_cast<int (*)()>(g15E4SelfPid)()):0;
+ e[2]=static_cast<uint32_t>(r[0]); e[3]=static_cast<uint32_t>(r[0]>>32); e[4]=static_cast<uint32_t>(r[1]);
+ uint32_t v=0; e[5]=g15M3Slot(0,v)?v:0xFFFFFFFFU; v=0; e[6]=g15M3Slot(2,v)?v:0xFFFFFFFFU; e[7]=0;
+ auto fp=reinterpret_cast<const uintptr_t *>(__builtin_frame_address(0));
+ for(int i=0;i<4;++i) {
+  uint64_t ra=0;
+  if(fp && !(reinterpret_cast<uintptr_t>(fp)&7) && reinterpret_cast<uintptr_t>(fp)>=0xFFFFFF8000000000ULL) {
+   ra=fp[1]; auto nx=reinterpret_cast<const uintptr_t *>(fp[0]);
+   fp=(nx>fp && reinterpret_cast<uintptr_t>(nx)-reinterpret_cast<uintptr_t>(fp)<0x8000)?nx:nullptr;
+  }
+  e[8+i*2]=static_cast<uint32_t>(ra); e[9+i*2]=static_cast<uint32_t>(ra>>32);
+ }
+}
+static uint64_t g15RelUnmap(void *pt,const uint64_t *r) {g15RelPut(0,pt,r,0,0); g15UnPut(r); return FunctionCast(g15RelUnmap,g15RelOrg[0])(pt,r);}
 static uint64_t g15RelMap(void *pt,const uint64_t *r,uint64_t a,uint64_t b) {
  const uint64_t v=FunctionCast(g15RelMap,g15RelOrg[1])(pt,r,a,b); g15RelPut(1,pt,r,a,b); return v;
 }
@@ -4442,6 +4464,11 @@ static void g15E8CatResolve() {
    uint32_t *x=&g15E8CatPp[(k%8)*16]; const uint64_t pml4=(static_cast<uint64_t>(c[17])<<32)|c[16]; uint64_t pte=0;
    x[0]=pml4?g15PpWalk(pml4,va,pte):8; x[1]=static_cast<uint32_t>(pte); x[2]=static_cast<uint32_t>(pte>>32);
    if(g15RelOn())g15RelFind(va,c[10],x);
+   uint32_t *u=&g15E8CatUn[(k%8)*16]; bzero(u,16*4);
+   if(g15RelOn()){const uint32_t un=__atomic_load_n(&g15UnN,__ATOMIC_ACQUIRE), um=un<4096?un:4096;
+    for(uint32_t i=0;i<um;++i){const uint32_t *ue=&g15UnLog[((un-1-i)%4096)*16]; const int32_t age=static_cast<int32_t>(c[10]-ue[0]);
+     if(age<0)continue; const uint64_t st=(static_cast<uint64_t>(ue[3])<<32)|ue[2];
+     if(va>=st && va-st<ue[4]){memcpy(u,ue,16*4); u[7]=static_cast<uint32_t>(age); break;}}}
   }
   uint32_t cls=0;
   const uint64_t bba=(static_cast<uint64_t>(c[7]&0xFFFF)<<32)|c[6];
