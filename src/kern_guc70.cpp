@@ -349,7 +349,9 @@ static uint32_t g15V8hFastSt[8] {};
 static uint32_t g15E7HtFixSt[4] {};
 static bool g15E7HtFixOn() {static int v=-1;if(v<0){v=checkKernelArgument("-xeguc-no-e7htfix")?0:1;g15E7HtFixSt[0]=static_cast<uint32_t>(v);}return v!=0;}
 // Modo 3 imitado (10/12, docs/engenharia/igguc-interface.md "Atalho para o modo atual", passo 1 do plano de 09/12):
-// -xeguc-fifo = SCI0 + sem serializeSubmission + fila FIFO por indice no host (corpo depois do g15V8hFire).
+// -xeguc-fifo = sem serializeSubmission + fila FIFO por indice no host (corpo depois do g15V8hFire). v3 (10/12): o SCI0
+// nao vem mais junto (quebra o display no modo 4: IGScheduler4::signalDisplayStampUpdate vazio, docs/engenharia/
+// igguc-interface.md); com o layout SCI o indice e um por motor e a fila e unica por motor. -xeguc-fifo-sci0 junta o SCI0.
 static bool g15M3On() {static int v=-1;if(v<0)v=checkKernelArgument("-xeguc-fifo")?1:0;return v!=0;}
 static bool g15M3Try(struct G15E4Ctx *e,uint32_t from,uint32_t tail);
 static void g15M3Pump();
@@ -2344,7 +2346,7 @@ static void g15E3Install(KernelPatcher &patcher,mach_vm_address_t address,size_t
  // serializeSubmission do IGScheduler4 isso e uma fila unica que o GuC 70 reordena (espera presa). O Info.plist do TGL
  // tem SingleChannelIndex=0 e o IGGuC de producao roda assim (64 stamps, LUT normal). Aqui o "orq $0x8000" vira
  // "orq $0": fica o 0 do Info.plist. -wex-g15-guc70-sci mantem o original.
- if(e4 && (checkKernelArgument("-wex-g15-guc70-sci0") || g15M3On()) && !checkKernelArgument("-wex-g15-guc70-nostampidx")) {   // modo 3: SCI0 junto   // v8h: so com -sci0 (v8g travava o login)
+ if(e4 && (checkKernelArgument("-wex-g15-guc70-sci0") || (g15M3On() && checkKernelArgument("-xeguc-fifo-sci0"))) && !checkKernelArgument("-wex-g15-guc70-nostampidx")) {   // fifo v3: SCI0 so com -xeguc-fifo-sci0   // v8h: so com -sci0 (v8g travava o login)
   static const uint8_t f[21] {0x48,0xc7,0xc0,0xff,0x7f,0xfe,0xff,0x49,0x23,0x84,0x24,0x90,0x11,0x00,0x00,0x48,0x0d,0x00,0x80,0x00,0x00};
   static const uint8_t r[21] {0x48,0xc7,0xc0,0xff,0x7f,0xfe,0xff,0x49,0x23,0x84,0x24,0x90,0x11,0x00,0x00,0x48,0x0d,0x00,0x00,0x00,0x00};
   const char *res="Size";
@@ -3561,7 +3563,7 @@ static void g15V8hFire(thread_call_param_t,thread_call_param_t) {
 // ===== Modo 3 imitado: fila FIFO por indice no host (-xeguc-fifo) =====
 // O firmware da Apple (escalonador 3, IGGuC) guarda uma fila por indice de stamp e entrega um item por vez, na ordem do
 // push; por isso o anel dele nao leva o MI_SEMAPHORE_WAIT do serializeSubmission (flag 0x10 so existe no IGScheduler4).
-// Aqui, com o noserial e o SCI0 ligados juntos: por indice, so um envio (de qualquer contexto) em voo no GuC; o seguinte
+// Aqui, com o noserial ligado junto: por indice, so um envio (de qualquer contexto) em voo no GuC; o seguinte
 // fica retido (o tail nao vai a LRC) ate o slot do indice chegar ao valor que o anterior escreve (aviso pelo
 // signalStampUpdate; timer de 1 ms de reserva). A cabeca de um indice tambem espera, ate 100 ms, as esperas que ela faz
 // em OUTROS indices (waitForSemaphore entre motores), para nao ocupar o motor parado num MI_SEMAPHORE_WAIT
