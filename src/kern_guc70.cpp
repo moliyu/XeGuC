@@ -570,12 +570,13 @@ static uint8_t *g15E7Accel {};
 // GuC 70 que o XeGuC ja engancha) e o IGGuC::sendHostToGucMessage vira stub (sucesso, sem chamar o bloco nem tocar no
 // 0xC180/0x1901F0): so conta as acoes. Sem envio de trabalho ainda (IGGuC::push e a etapa 2).
 // G15M3Oficial: 0 chamadas do loadFirmware, 1 IGHardwareGuC criado, 2 mensagens, 3 ultima acao | flags<<16 (alto),
-// 4 mascara das acoes vistas (bit = acao), 5 chamadas com bloco, 6 chamadas do canLoadFirmware.
+// 4 mascara das acoes vistas (bit = acao), 5 chamadas com bloco, 6 chamadas do canLoadFirmware, 7 eventTimeouts.
 static bool g15M3oOn() {static int v=-1; if(v<0)v=checkKernelArgument("-xeguc-modo3")?1:0; return v==1;}
 static void *(*g15M3oWith)(void *accel) {};
 static void *g15M3oHw {};
 static uint32_t g15M3oSt[8] {};
-static uint32_t g15M3oAc[16] {};   // primeiras 16 mensagens: acao | (palavra 1 da mensagem & 0xFFFF) << 16
+static uint32_t g15M3oAc[16] {};   // primeiras 16 mensagens: palavra 0 (acao | argumento << 16)
+static uint32_t g15M3oEt[8] {};    // primeiros 8 eventTimeout: indice | (ms desde o boot / 100) << 8
 static bool g15M3oLoadFw(void *igguc) {
  ++g15M3oSt[0];
  void *accel=igguc?*reinterpret_cast<void **>(static_cast<uint8_t *>(igguc)+0x10):nullptr;
@@ -592,7 +593,7 @@ static bool g15M3oSend(void *igguc,const void *msg,uint32_t flags,void *blk) {
  (void)igguc;
  const uint32_t a=msg?*static_cast<const uint16_t *>(msg):0xFFFFU;
  const uint32_t n=__atomic_add_fetch(&g15M3oSt[2],1,__ATOMIC_RELAXED);
- if(n<=16)g15M3oAc[n-1]=(a&0xFFFF)|(msg?static_cast<const uint32_t *>(msg)[1]<<16:0);
+ if(n<=16)g15M3oAc[n-1]=msg?static_cast<const uint32_t *>(msg)[0]:0xFFFFFFFFU;
  if(n<=48 || !(n&(n-1))) {   // o log sobrevive a um panic (log show do boot anterior); o IORegistry nao
   const uint32_t *w=static_cast<const uint32_t *>(msg);
   SYSLOG("igfx","G15 modo3 oficial: msg #%u acao %u flags %x bloco %d | %08x %08x %08x %08x",n,a,flags,blk?1:0,
@@ -4636,15 +4637,22 @@ static void g15E7Fire(thread_call_param_t,thread_call_param_t) {
 static mach_vm_address_t g15EvtTimeoutOrg {};
 static uint64_t g15EvtTimeoutWrap(void *self,uint64_t idx,uint64_t c,uint64_t d,uint64_t e,uint64_t f) {
  auto m=g15HangMmio;
- // Passo 2, etapa 1 (10/12): o envio do IGGuC ainda nao chega ao GuC 70, entao o 1o eventTimeout e o fim esperado do
+ // Passo 2, etapa 1 (10/12): o envio do IGGuC ainda nao chega ao GuC 70, entao um eventTimeout e o fim esperado do
  // teste. O log do kernel nao guarda as linhas do XeGuC e o IORegistry some no reboot: o panic leva os contadores.
- // -xeguc-modo3-nopanic segue para a recuperacao normal (o WEX do modo3-oficial ja nao salta para 0 no halt).
- if(g15M3oOn() && !checkKernelArgument("-xeguc-modo3-nopanic")) {
-  const uint32_t c000=m?*reinterpret_cast<volatile uint32_t *>(m+0xC000):0xFFFFFFFFU;
-  const uint32_t *a=g15M3oAc,*t=g15M3oSt;
-  panic("G15 modo3 oficial etapa 1: eventTimeout(%llu) | st load %u hw %u msgs %u ult %x mask %x bloco %u canLoad %u | "
-   "c000=%08x | acoes %x %x %x %x %x %x %x %x %x %x %x %x %x %x %x %x",idx,t[0],t[1],t[2],t[3],t[4],t[5],t[6],c000,
-   a[0],a[1],a[2],a[3],a[4],a[5],a[6],a[7],a[8],a[9],a[10],a[11],a[12],a[13],a[14],a[15]);
+ // v2 panicava no 1o, que vem do proprio IntelAccelerator::startGraphicsEngine (finishAllStamps -> restart_channel,
+ // indice 8): agora panica no N-esimo (xeguc-modo3-panicn=N, padrao 3; 0 = nunca) e guarda indice e hora dos 8 primeiros.
+ if(g15M3oOn()) {
+  static uint32_t lim=0xFFFFFFFFU; if(lim==0xFFFFFFFFU){lim=3;PE_parse_boot_argn("xeguc-modo3-panicn",&lim,sizeof(lim));}
+  const uint32_t k=__atomic_add_fetch(&g15M3oSt[7],1,__ATOMIC_RELAXED);
+  if(k<=8)g15M3oEt[k-1]=static_cast<uint32_t>(idx&0xFF)|static_cast<uint32_t>(g15E8Now()/100000000ULL)<<8;
+  if(lim && k>=lim) {
+   const uint32_t c000=m?*reinterpret_cast<volatile uint32_t *>(m+0xC000):0xFFFFFFFFU;
+   const uint32_t *a=g15M3oAc,*t=g15M3oSt,*e=g15M3oEt;
+   panic("G15 modo3 oficial etapa 1 v3: eventTimeout #%u | st load %u hw %u msgs %u ult %x mask %x bloco %u canLoad %u | "
+    "c000=%08x | et %x %x %x %x %x %x %x %x | msgs %x %x %x %x %x %x %x %x %x %x %x %x %x %x %x %x",k,t[0],t[1],t[2],t[3],
+    t[4],t[5],t[6],c000,e[0],e[1],e[2],e[3],e[4],e[5],e[6],e[7],
+    a[0],a[1],a[2],a[3],a[4],a[5],a[6],a[7],a[8],a[9],a[10],a[11],a[12],a[13],a[14],a[15]);
+  }
  }
  if(m) {
   auto r=[&](uint32_t a){return *reinterpret_cast<volatile uint32_t *>(m+a);};
