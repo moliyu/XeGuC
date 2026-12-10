@@ -3717,6 +3717,14 @@ static bool g15M3FlyFree(uint32_t idx,uint64_t now) {   // sob g15E4Lock
  if(f.nov) {   // v4: batch sem stamp; o stamp do mesmo contexto vem no envio seguinte (submitStamp) e passa direto
   auto e=g15E4Find(f.hc);
   if(!e || !e->cpu || !g15E7Alive(e)){f.busy=0;++g15M3St[9];return true;}
+  // modo 3 oficial (10/12 v5, sem saidas que quebram a ordem): o indice so solta quando o anel do contexto esvaziou
+  // (o batch ja rodou); fora dele, 50 ms como antes.
+  if(g15M3oOn()) {
+   if(now-f.t<1000000ULL)return false;
+   g15E7Flush(e->cpu+0x1000/4,0x40);
+   if((e->cpu[0x1014/4]&0x1FFFFC)==(e->cpu[0x101C/4]&0x1FFFF8)){f.busy=0;++g15M3St[19];return true;}
+   return false;
+  }
   if(now-f.t>50000000ULL){f.busy=0;++g15M3St[19];return true;}
   return false;
  }
@@ -3840,7 +3848,7 @@ static void g15M3Pump() {   // sob g15E4Lock
     if(g15M3CrossSq[x]!=h.sq[0]){g15M3CrossSq[x]=h.sq[0]; g15M3CrossT[x]=now; ++g15M3St[7];}
     // 10/12: xeguc-modo3-crossms=N muda os 100 ms (0 = nunca vai antes da espera cumprida). Panic da v3 no modo 3:
     // 10 saidas destas e o BCS preso num MI_SEMAPHORE_WAIT.
-    static uint64_t crossNs=~0ULL; if(crossNs==~0ULL){uint32_t ms=100;PE_parse_boot_argn("xeguc-modo3-crossms",&ms,sizeof(ms));crossNs=ms?ms*1000000ULL:~1ULL;}
+    static uint64_t crossNs=~0ULL; if(crossNs==~0ULL){uint32_t ms=g15M3oOn()?0:100;PE_parse_boot_argn("xeguc-modo3-crossms",&ms,sizeof(ms));crossNs=ms?ms*1000000ULL:~1ULL;}
     if(now-g15M3CrossT[x]<crossNs){cm|=wm;continue;}
     ++g15M3St[8];   // 100 ms: vai assim mesmo (o GuC preempta pelo tempo)
    }
@@ -4750,10 +4758,10 @@ static uint64_t g15EvtTimeoutWrap(void *self,uint64_t idx,uint64_t c,uint64_t d,
    panic("G15 modo3 etapa 2: eventTimeout #%u idx %u tipo %u | msgs %u mask %x push %u desc %u ult %x cleanup %u | E4 envios %u"
     " ids %u | et %x %x %x %x %x %x %x %x | c000=%08x dw0=%08x | RCS h=%x t=%x acthd=%x ipehr=%08x idone=%08x bb=%x els=%08x:%08x"
     " | BCS h=%x t=%x acthd=%x ipehr=%08x | VCS h=%x t=%x acthd=%x ipehr=%08x | FAULT %08x tlb=%08x:%08x | BCS esr=%08x eir=%08x"
-    " | fila retidos %u soltos %u voo %u 5s %u maior %u cross %u/%u | msgs %x %x %x %x %x %x %x %x | %s",t[7],static_cast<unsigned>(idx),rtype,t[2],t[4],t[8],t[9],t[10],t[11],g15E4St[0],g15E4St[1],
+    " | fila retidos %u soltos %u voo %u 5s %u maior %u cross %u/%u novsolto %u semordem %u cheia %u | msgs %x %x %x %x %x %x %x %x | %s",t[7],static_cast<unsigned>(idx),rtype,t[2],t[4],t[8],t[9],t[10],t[11],g15E4St[0],g15E4St[1],
     e[0],e[1],e[2],e[3],e[4],e[5],e[6],e[7],guc,dw0,v[0][0],v[0][1],v[0][2],v[0][3],v[0][4],v[0][5],v[0][7],v[0][8],
     v[1][0],v[1][1],v[1][2],v[1][3],v[2][0],v[2][1],v[2][2],v[2][3],flt,fd0,fd1,bes,bei,
-    g15M3St[1],g15M3St[3],g15M3St[4],g15M3St[10],g15M3St[13],g15M3St[7],g15M3St[8],a[8],a[9],a[10],a[11],a[12],a[13],a[14],a[15],fq);
+    g15M3St[1],g15M3St[3],g15M3St[4],g15M3St[10],g15M3St[13],g15M3St[7],g15M3St[8],g15M3St[19],g15M3St[6],g15M3St[11],a[8],a[9],a[10],a[11],a[12],a[13],a[14],a[15],fq);
   }
   // GuC 70 (etapa 5 v3): mesmo panic, mas com o estado do envio 70 (contadores, G2H, CTB, semaforos, CCID)
   // Etapa 7: sem -wex-g15-guc70-hangpanic o timeout vira recuperacao. No escalonador 4 o eventTimeout da Apple nao faz
