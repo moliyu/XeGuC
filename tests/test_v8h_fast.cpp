@@ -161,6 +161,45 @@ int main() {
 	assert(waitMaskBit(-1) == 0ULL);
 	assert(waitMaskBit(64) == 0ULL);
 
-	std::puts("PASS test_v8h_fast: self-pipelining, cross-context hold, pump coalescing, wrap-around, malformed fallback");
+	// 9. Modo 3 (scanM3): escrita do proprio indice, esperas em outros slots, espera satisfeita no proprio trecho
+	{
+		std::vector<uint32_t> r(sz / 4, 0);
+		uint32_t o = 0x3F00; // perto do fim: o trecho da a volta no anel
+		const uint32_t from = o;
+		emitSemWait(r, o, sz, kStampBase + 5 * 64, 70);   // espera cruzada (idx 5)
+		emitNoop(r, o, sz);
+		emitPipeControlWrite(r, o, sz, kStampBase + 7 * 64, 30);   // escreve no idx 7...
+		emitSemWait(r, o, sz, kStampBase + 7 * 64, 30);   // ...e espera ele mesmo: satisfeita no trecho
+		emitSemWait(r, o, sz, kStampBase + 5 * 64, 72);   // repetida no idx 5: fica a maior
+		emitFlushDwWrite(r, o, sz, kStampBase + 2 * 64, 200); // proprio indice = 2
+		emitPipeControlWrite(r, o, sz, kStampBase + 2 * 64, 201);
+		emitSemWait(r, o, sz, 0x90000000ULL, 1);          // fora da pagina de stamps: ignorada
+		emitNoop(r, o, sz);
+		auto m = scanM3(r.data(), sz, from, o, kStampBase, 2);
+		assert(m.parseOk && m.hasOwnWrite && m.ownWriteVal == 201);
+		assert(m.nWait == 1 && m.wait[0].idx == 5 && m.wait[0].val == 72 && !m.waitOverflow);
+		// sem escrita no proprio indice
+		auto m2 = scanM3(r.data(), sz, from, o, kStampBase, 3);
+		assert(m2.parseOk && !m2.hasOwnWrite);
+		// indice invalido / anel ruim
+		assert(!scanM3(r.data(), sz, from, o, kStampBase, -1).parseOk);
+		assert(!scanM3(r.data(), sz, from, o, kStampBase, 64).parseOk);
+		assert(!scanM3(nullptr, sz, from, o, kStampBase, 0).parseOk);
+		// m3FlyDone com volta do contador
+		assert(m3FlyDone(false, 10, 0));
+		assert(!m3FlyDone(true, 10, 9));
+		assert(m3FlyDone(true, 10, 10));
+		assert(m3FlyDone(true, 0xFFFFFFFEU, 3));
+		assert(!m3FlyDone(true, 3, 0xFFFFFFFEU));
+		// mais de 8 esperas distintas
+		std::vector<uint32_t> r3(sz / 4, 0);
+		uint32_t q = 0;
+		for (uint32_t i = 10; i < 20; ++i) emitSemWait(r3, q, sz, kStampBase + i * 64, i);
+		emitNoop(r3, q, sz);
+		auto m3 = scanM3(r3.data(), sz, 0, q, kStampBase, 0);
+		assert(m3.parseOk && m3.nWait == 8 && m3.waitOverflow);
+	}
+
+	std::puts("PASS test_v8h_fast: self-pipelining, cross-context hold, pump coalescing, wrap-around, malformed fallback, modo3 scan");
 	return 0;
 }

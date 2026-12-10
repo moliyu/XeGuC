@@ -348,6 +348,20 @@ static uint32_t g15V8hFastSt[8] {};
 // 0 enabled, 1 HEAD==TAIL matched, 2 stamps completed on hard-discard, 3 banned-guilty hard-discarded
 static uint32_t g15E7HtFixSt[4] {};
 static bool g15E7HtFixOn() {static int v=-1;if(v<0){v=checkKernelArgument("-xeguc-no-e7htfix")?0:1;g15E7HtFixSt[0]=static_cast<uint32_t>(v);}return v!=0;}
+// Modo 3 imitado (10/12, docs/engenharia/igguc-interface.md "Atalho para o modo atual", passo 1 do plano de 09/12):
+// -xeguc-fifo = SCI0 + sem serializeSubmission + fila FIFO por indice no host (corpo depois do g15V8hFire).
+static bool g15M3On() {static int v=-1;if(v<0)v=checkKernelArgument("-xeguc-fifo")?1:0;return v!=0;}
+static bool g15M3Try(struct G15E4Ctx *e,uint32_t from,uint32_t tail);
+static void g15M3Pump();
+static void g15M3FlyClear();
+static void g15M3FlyDrop(const struct G15E4Ctx *e);
+static volatile uint64_t g15M3CrossMask {};
+// G15Guc70M3: 0 ligado, 1 trechos retidos (contexto novo na fila), 2 trechos apensados (contexto ja retido), 3 soltos pela
+// bomba, 4 enviados direto (indice livre), 5 enviados sem escrita no proprio indice (nao entram em voo), 6 sem indice ou
+// varredura falhou (vao sem ordem), 7 cabecas retidas por espera de outro indice, 8 esperas entre indices vencidas (100 ms),
+// 9 em voo soltos por contexto que saiu, 10 em voo vencidos (5 s e anel vazio), 11 tabela cheia (vai direto), 12 noserial aplicado
+// (0x5E10), 13 maior retido, 14 esperas do proprio indice vistas (sobra do serializeSubmission), 15 limpezas do em voo
+static uint32_t g15M3St[16] {};
 static bool g15V8hOn();
 static bool g15V8hHeld(const struct G15E4Ctx *e);
 static uint32_t g15V8hEnd(const struct G15E4Ctx *e);
@@ -2073,6 +2087,7 @@ static bool g15E4Tick() {
   IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70Capture",cap,32+g15CapLen);}
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70V8h",g15V8HSt,sizeof(g15V8HSt));
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70V8hFast",g15V8hFastSt,sizeof(g15V8hFastSt));
+ if(g15M3On()){g15M3St[0]=1;g15M3St[12]=g15V8C[9];IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70M3",g15M3St,sizeof(g15M3St));}
  g15E7HtFixOn();
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70E7HtFix",g15E7HtFixSt,sizeof(g15E7HtFixSt));
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70Rps",g15E6Rps,sizeof(g15E6Rps));
@@ -2318,7 +2333,7 @@ static void g15E3Install(KernelPatcher &patcher,mach_vm_address_t address,size_t
  // serializeSubmission do IGScheduler4 isso e uma fila unica que o GuC 70 reordena (espera presa). O Info.plist do TGL
  // tem SingleChannelIndex=0 e o IGGuC de producao roda assim (64 stamps, LUT normal). Aqui o "orq $0x8000" vira
  // "orq $0": fica o 0 do Info.plist. -wex-g15-guc70-sci mantem o original.
- if(e4 && checkKernelArgument("-wex-g15-guc70-sci0") && !checkKernelArgument("-wex-g15-guc70-nostampidx")) {   // v8h: so com -sci0 (v8g travava o login)
+ if(e4 && (checkKernelArgument("-wex-g15-guc70-sci0") || g15M3On()) && !checkKernelArgument("-wex-g15-guc70-nostampidx")) {   // modo 3: SCI0 junto   // v8h: so com -sci0 (v8g travava o login)
   static const uint8_t f[21] {0x48,0xc7,0xc0,0xff,0x7f,0xfe,0xff,0x49,0x23,0x84,0x24,0x90,0x11,0x00,0x00,0x48,0x0d,0x00,0x80,0x00,0x00};
   static const uint8_t r[21] {0x48,0xc7,0xc0,0xff,0x7f,0xfe,0xff,0x49,0x23,0x84,0x24,0x90,0x11,0x00,0x00,0x48,0x0d,0x00,0x00,0x00,0x00};
   const char *res="Size";
@@ -3346,7 +3361,7 @@ static void g15V8NoSerial() {
  // initWithAccelerator passa 0x11). O i915 nao usa MI_SEMAPHORE_WAIT entre contextos com o GuC (I915_ENGINE_HAS_SEMAPHORES
  // comentado no intel_guc_submission.c); aqui a espera do proprio indice prende o motor sem preempcao -> ENGINE_FAILURE.
  // G15Guc70V8[9] recebe 0x5E10 quando aplicado (antes: chute sem MODE_DONE, raro).
-  static int ns=-1; if(ns<0)ns=checkKernelArgument("-wex-g15-guc70-noserial")?1:0;
+  static int ns=-1; if(ns<0)ns=(checkKernelArgument("-wex-g15-guc70-noserial") || g15M3On())?1:0;   // modo 3: sempre
   if(ns==1 && g15E7Accel) {
    auto sch=*reinterpret_cast<uint8_t *const *>(g15E7Accel+0x1250);
    if(sch){auto fl=reinterpret_cast<volatile uint32_t *>(sch+0xc); if(*fl&0x10){*fl&=~0x10U; g15V8C[9]=0x5E10;} ns=2;}
@@ -3387,7 +3402,7 @@ static void g15V8Skip(G15E4Ctx *e,uint32_t h,uint32_t t) {
 // (a cada envio e a cada 1 ms enquanto houver retido) solta trecho a trecho quando o slot chega: a espera ja satisfeita
 // nao prende o motor. Espera retida ha mais de 100 ms passa pelo g15V8Ser (valor de contexto morto -> rebaixa). Recuperacao,
 // restart, troca de LRCA/solta e recarga soltam tudo antes (o caminho antigo enxerga o anel inteiro). -wex-g15-guc70-nohold.
-struct G15V8H {uint64_t hc; uint32_t tail, n; uint64_t t0, tser; uint8_t waitIdx; uint32_t seg[512];};   // v8h3: 512 (60 enchia na Galeria)   // hc: a tabela G15E4Ctx desloca no erase
+struct G15V8H {uint64_t hc; uint32_t tail, n; uint64_t t0, tser; uint8_t waitIdx; uint32_t seg[512]; uint32_t sq[512];};   // modo 3: sq = ordem de chegada do trecho, waitIdx = indice proprio   // v8h3: 512 (60 enchia na Galeria)   // hc: a tabela G15E4Ctx desloca no erase
 static G15V8H g15V8H[64]; static uint32_t g15V8HN;   // g15V8hSerNow: um contexto saiu (valores podem ter se perdido)
 static volatile uint64_t g15V8hWaitMask {};
 static volatile uint32_t g15V8hIrqPending {};
@@ -3397,12 +3412,13 @@ static bool g15V8hFastOn() {static int v=-1;if(v<0){v=checkKernelArgument("-xegu
 static void g15V8hRefreshMask() {
  uint64_t m=0;
  for(uint32_t i=0;i<g15V8HN;++i)m|=XEGUCV8HFast::waitMaskBit(static_cast<int32_t>(g15V8H[i].waitIdx));
+ if(g15V8HN && g15M3On())m|=__atomic_load_n(&g15M3CrossMask,__ATOMIC_RELAXED);   // modo 3: esperas entre indices da cabeca
  __atomic_store_n(&g15V8hWaitMask,m,__ATOMIC_RELEASE);
 }
 static void g15V8hSigStampWrap(void *accel,const uint64_t *mask) {
  if(g15V8hSigStampOrg)
   reinterpret_cast<void (*)(void *,const uint64_t *)>(g15V8hSigStampOrg)(accel,mask);
- if(!g15V8hFastOn())return;
+ if(!g15V8hFastOn() && !g15M3On())return;
  const uint64_t wm=__atomic_load_n(&g15V8hWaitMask,__ATOMIC_ACQUIRE);
  if(wm && mask && (*mask & wm) && g15V8hCall) {
   __atomic_store_n(&g15V8hIrqPending,1U,__ATOMIC_RELEASE);
@@ -3435,6 +3451,7 @@ static void g15V8hArm() {
 static void g15V8hDel(G15V8H *h) {*h=g15V8H[--g15V8HN]; g15V8HSt[5]=g15V8HN; g15V8hRefreshMask();}
 // trecho novo [from,tail) de e: retem? (sob g15E4Lock)
 static bool g15V8hTry(G15E4Ctx *e,uint32_t from,uint32_t tail) {
+ if(g15M3On())return g15M3Try(e,from,tail);   // modo 3: fila FIFO por indice
  if(auto h=g15V8HN?g15V8hFind(e):nullptr) {
   if(h->n<512){h->seg[h->n++]=from; h->tail=tail; ++g15V8HSt[1]; return true;}
   h->tail=tail; ++g15V8HSt[7]; return true;   // v8h3 cheio: junta ao ultimo trecho (nunca solta espera nao satisfeita)
@@ -3469,17 +3486,20 @@ static void g15V8hGo(G15E4Ctx *e,uint32_t t,uint64_t held) {
  if(!g15E7Dead && g15E7Alive(e)){g15FinWait(e); g15E4Run(e,t);}   // v8h37c: a soltura tambem espera o fechamento
 }
 static void g15V8hReleaseAll() {   // sob g15E4Lock
+ if(g15M3On())g15M3FlyClear();   // modo 3: recuperacao/recarga zera os em voo
  if(!g15V8HN)return;
  const uint64_t now=g15V8hNow();
  while(g15V8HN){auto &h=g15V8H[g15V8HN-1]; ++g15V8HSt[3]; if(auto e=g15E4Find(h.hc)){XEGUCV8HFast::clearOwnSent(e->ownIdx,e->ownSent);g15V8hGo(e,h.tail,now-h.t0);} g15V8hDel(&h);}
 }
 static void g15V8hDropOne(G15E4Ctx *e,bool lrcOk) {   // sob g15E4Lock: o contexto vai sair (solto/troca de LRCA)
+ if(g15M3On())g15M3FlyDrop(e);
  XEGUCV8HFast::clearOwnSent(e->ownIdx,e->ownSent);
  auto h=g15V8HN?g15V8hFind(e):nullptr; if(!h)return;
  if(lrcOk && e->cpu){e->cpu[0x101C/4]=h->tail; g15Clf(e->cpu+0x101C/4); __asm__ volatile("mfence":::"memory");}
  g15V8hDel(h);
 }
 static void g15V8hPump() {   // sob g15E4Lock
+ if(g15M3On()){g15M3Pump();return;}
  if(!g15V8HN || g15E7Busy)return;
  const uint64_t now=g15V8hNow();
  const bool fast=g15V8hFastOn();
@@ -3527,8 +3547,135 @@ static void g15V8hFire(thread_call_param_t,thread_call_param_t) {
  IOLockLock(g15E4Lock); g15V8hPump(); const uint32_t n=g15V8HN; IOLockUnlock(g15E4Lock);
  if(n && !__atomic_load_n(&g15V8hIrqPending,__ATOMIC_ACQUIRE))g15V8hArm();
 }
+// ===== Modo 3 imitado: fila FIFO por indice no host (-xeguc-fifo) =====
+// O firmware da Apple (escalonador 3, IGGuC) guarda uma fila por indice de stamp e entrega um item por vez, na ordem do
+// push; por isso o anel dele nao leva o MI_SEMAPHORE_WAIT do serializeSubmission (flag 0x10 so existe no IGScheduler4).
+// Aqui, com o noserial e o SCI0 ligados juntos: por indice, so um envio (de qualquer contexto) em voo no GuC; o seguinte
+// fica retido (o tail nao vai a LRC) ate o slot do indice chegar ao valor que o anterior escreve (aviso pelo
+// signalStampUpdate; timer de 1 ms de reserva). A cabeca de um indice tambem espera, ate 100 ms, as esperas que ela faz
+// em OUTROS indices (waitForSemaphore entre motores), para nao ocupar o motor parado num MI_SEMAPHORE_WAIT
+// (-xeguc-fifo-nocross desliga so isso). Retidos usam a tabela da v8h (G15V8H: trechos de cada contexto em ordem); sq da a
+// ordem de chegada entre contextos do mesmo indice; waitIdx = indice proprio. Recuperacao/recarga soltam tudo e zeram os
+// em voo (g15V8hReleaseAll); contexto que sai solta o em voo dele. Em voo ha mais de 5 s sem stamp so e solto com o anel
+// dele vazio (head = tail na LRC): soltar com ele rodando deixaria o slot andar fora de ordem (o que derrubou a v8e).
+struct G15M3Fly {uint64_t hc, t; uint32_t val; uint8_t busy;};
+static G15M3Fly g15M3Fly[64] {};
+static uint32_t g15M3Seq {};
+static uint32_t g15M3CrossSq[64] {}; static uint64_t g15M3CrossT[64] {};
+static bool g15M3CrossOn() {static int v=-1;if(v<0)v=checkKernelArgument("-xeguc-fifo-nocross")?0:1;return v!=0;}
+static bool g15M3Slot(uint32_t idx,uint32_t &v) {
+ auto accel=g15E7Accel; auto em=accel?*reinterpret_cast<uint8_t *const *>(accel+0x380):nullptr;
+ if(!em || idx>=64)return false;
+ auto slots=*reinterpret_cast<volatile uint32_t *volatile **>(em+0x28); volatile uint32_t *slot=slots?slots[idx]:nullptr;
+ if(!slot)return false;
+ v=*slot; return true;
+}
+static XEGUCV8HFast::M3Scan g15M3Scan(const G15E4Ctx *e,uint32_t from,uint32_t to,int32_t idx) {
+ XEGUCV8HFast::M3Scan bad {}; bad.parseOk=false;
+ uint32_t sz=0; auto ring=g15E7Ring(e,sz); const uint64_t base=g15SLBase(e);
+ if(!ring || !base || idx<0 || idx>=64 || sz<0x1000 || (sz&(sz-1)))return bad;
+ const uint32_t p=(from&0x1FFFFC)&(sz-1), end=(to&0x1FFFF8)&(sz-1);
+ uint32_t rem=(end+sz-p)&(sz-1); if(rem>16384U)rem=16384U;
+ for(uint32_t x=0;x<rem+64;x+=64)g15Clf(reinterpret_cast<volatile uint8_t *>(ring)+(((p&~63U)+x)&(sz-1)));
+ __asm__ volatile("mfence":::"memory");
+ return XEGUCV8HFast::scanM3(ring,sz,from,to,base,idx);
+}
+// esperas do trecho ja cumpridas? mask = indices que ainda faltam
+static bool g15M3WaitsOk(const XEGUCV8HFast::M3Scan &s,uint64_t &mask) {
+ mask=0;
+ for(uint32_t k=0;k<s.nWait;++k) {
+  uint32_t v=0; const uint32_t wi=s.wait[k].idx;
+  if(g15M3Slot(wi,v) && static_cast<int32_t>(v-s.wait[k].val)<0)mask|=1ULL<<wi;
+ }
+ return !mask;
+}
+static bool g15M3FlyFree(uint32_t idx,uint64_t now) {   // sob g15E4Lock
+ auto &f=g15M3Fly[idx]; if(!f.busy)return true;
+ uint32_t v=0;
+ if(!g15M3Slot(idx,v) || XEGUCV8HFast::m3FlyDone(true,f.val,v)){f.busy=0;return true;}
+ auto e=g15E4Find(f.hc);
+ if(!e || !e->cpu || !g15E7Alive(e)){f.busy=0;++g15M3St[9];return true;}
+ if(now-f.t>5000000000ULL) {   // 5 s sem o stamp: solta so se o anel dele ja esvaziou (rodando = espera; v8e: slot fora de ordem)
+  g15E7Flush(e->cpu+0x1000/4,0x40);
+  if((e->cpu[0x1014/4]&0x1FFFFC)==(e->cpu[0x101C/4]&0x1FFFF8)){f.busy=0;++g15M3St[10];return true;}
+ }
+ return false;
+}
+static void g15M3FlyMark(uint32_t idx,const G15E4Ctx *e,const XEGUCV8HFast::M3Scan &s,uint64_t now) {
+ if(idx>=64)return;
+ if(!s.hasOwnWrite){++g15M3St[5];return;}   // sem valor para esperar: o proximo do indice nao fica atras deste
+ g15M3Fly[idx]=G15M3Fly{e->hc,now,s.ownWriteVal,1};
+}
+static void g15M3FlyClear() {memset(g15M3Fly,0,sizeof(g15M3Fly)); ++g15M3St[15];}
+static void g15M3FlyDrop(const G15E4Ctx *e) {for(auto &f:g15M3Fly)if(f.busy && f.hc==e->hc){f.busy=0;++g15M3St[9];}}
+// trecho novo [from,tail) de e: retem? (sob g15E4Lock)
+static bool g15M3Try(G15E4Ctx *e,uint32_t from,uint32_t tail) {
+ g15V8NoSerial();   // o mais cedo possivel (a vigia tambem aplica)
+ const uint32_t sq=++g15M3Seq;
+ if(auto h=g15V8HN?g15V8hFind(e):nullptr) {   // contexto ja na fila: o trecho vai para o fim dela
+  if(h->n<512){h->sq[h->n]=sq; h->seg[h->n++]=from; h->tail=tail; ++g15M3St[2]; return true;}
+  h->tail=tail; ++g15M3St[11]; return true;   // cheio: junta ao ultimo trecho
+ }
+ const int32_t idx=g15E8Idx(e);
+ const auto s=g15M3Scan(e,from,tail,idx);
+ if(!s.parseOk){++g15M3St[6];return false;}   // sem indice ou anel ilegivel: vai sem ordem (como antes)
+ for(uint32_t k=0;k<s.nWait;++k)if(s.wait[k].idx==static_cast<uint32_t>(idx))++g15M3St[14];
+ const uint64_t now=g15V8hNow();
+ bool busy=!g15M3FlyFree(static_cast<uint32_t>(idx),now);
+ for(uint32_t i=0;i<g15V8HN && !busy;++i)if(g15V8H[i].waitIdx==static_cast<uint8_t>(idx))busy=true;   // FIFO: ha fila
+ uint64_t wm=0; const bool cross=g15M3CrossOn() && !g15M3WaitsOk(s,wm);
+ if(!busy && !cross){g15M3FlyMark(static_cast<uint32_t>(idx),e,s,now); ++g15M3St[4]; return false;}
+ if(g15V8HN>=64){++g15M3St[11];return false;}
+ auto &h=g15V8H[g15V8HN++]; h.hc=e->hc; h.tail=tail; h.n=1; h.seg[0]=from; h.sq[0]=sq; h.t0=h.tser=now;
+ h.waitIdx=static_cast<uint8_t>(idx);
+ ++g15M3St[1]; g15V8HSt[5]=g15V8HN; if(g15V8HN>g15M3St[13])g15M3St[13]=g15V8HN;
+ if(cross && !busy){g15M3CrossSq[idx]=sq; g15M3CrossT[idx]=now; ++g15M3St[7]; __atomic_or_fetch(&g15M3CrossMask,wm,__ATOMIC_RELAXED);}
+ g15V8hRefreshMask();
+ if(g15SLOn())g15SLAdd(20,static_cast<uint32_t>(idx),e->cls,s.ownWriteVal,e->id,e->pid,tail);
+ if(!__atomic_load_n(&g15V8hIrqPending,__ATOMIC_ACQUIRE))g15V8hArm();
+ return true;
+}
+static void g15M3Pump() {   // sob g15E4Lock
+ if(!g15V8HN || g15E7Busy)return;
+ const uint64_t now=g15V8hNow();
+ for(uint32_t i=0;i<g15V8HN;) {   // contexto que sumiu/morreu ou GuC parado: como a v8h (o trecho inteiro vai)
+  auto &h=g15V8H[i]; G15E4Ctx *e=g15E4Find(h.hc);
+  if(!e){g15V8hDel(&h);continue;}
+  if(!e->cpu || !g15E7Alive(e) || g15E7Dead){g15M3FlyDrop(e);g15V8hGo(e,h.tail,now-h.t0);g15V8hDel(&h);continue;}
+  ++i;
+ }
+ uint64_t cm=0;
+ for(uint32_t guard=0;guard<256 && g15V8HN;++guard) {
+  int8_t best[64]; memset(best,-1,sizeof(best));   // cabeca de cada indice = trecho mais antigo (menor sq)
+  for(uint32_t i=0;i<g15V8HN;++i) {
+   const uint32_t x=g15V8H[i].waitIdx; if(x>=64)continue;
+   if(best[x]<0 || static_cast<int32_t>(g15V8H[i].sq[0]-g15V8H[best[x]].sq[0])<0)best[x]=static_cast<int8_t>(i);
+  }
+  bool moved=false; cm=0;
+  for(uint32_t x=0;x<64 && !moved;++x) {
+   if(best[x]<0 || !g15M3FlyFree(x,now))continue;
+   auto &h=g15V8H[best[x]]; G15E4Ctx *e=g15E4Find(h.hc); if(!e)continue;
+   const uint32_t to=h.n>1?h.seg[1]:h.tail;
+   const auto s=g15M3Scan(e,h.seg[0],to,static_cast<int32_t>(x));
+   uint64_t wm=0;
+   if(s.parseOk && g15M3CrossOn() && !g15M3WaitsOk(s,wm)) {
+    if(g15M3CrossSq[x]!=h.sq[0]){g15M3CrossSq[x]=h.sq[0]; g15M3CrossT[x]=now; ++g15M3St[7];}
+    if(now-g15M3CrossT[x]<100000000ULL){cm|=wm;continue;}
+    ++g15M3St[8];   // 100 ms: vai assim mesmo (o GuC preempta pelo tempo)
+   }
+   g15V8hGo(e,to,now-h.t0); ++g15M3St[3]; ++g15V8HSt[2];
+   if(s.parseOk)g15M3FlyMark(x,e,s,now); else ++g15M3St[6];
+   if(h.n>1){for(uint32_t j=1;j<h.n;++j){h.seg[j-1]=h.seg[j]; h.sq[j-1]=h.sq[j];} --h.n; h.t0=h.tser=now;}
+   else g15V8hDel(&h);
+   moved=true;
+  }
+  if(!moved)break;
+ }
+ __atomic_store_n(&g15M3CrossMask,cm,__ATOMIC_RELAXED);
+ g15V8hRefreshMask();
+}
 static void g15E8DropStamp(G15E4Ctx *e) {
- if(g15E8Off() || !e->cpu || !g15E7Alive(e) || !g15E8Pending(e))return;
+ if(g15E8Off()|| !e->cpu || !g15E7Alive(e) || !g15E8Pending(e))return;
  ++g15E8[5];
  if(g15E8NoDrop()){++g15E8[44];return;}   // 8b: -wex-g15-guc70-nodropstamp
  if(g15E8Complete(e))g15E7Kick(0,0);
@@ -4509,7 +4656,7 @@ __attribute__((noinline)) static void g15Sched4Diag(KernelPatcher &patcher,size_
   const bool ok=patcher.routeMultiple(index,&et,1,address,size);patcher.clearError();
   IORegistryEntry::getRegistryRoot()->setProperty("G15GucHangRouted",ok);
  }
- if(g15Guc70E4 && g15V8hOn() && g15V8hFastOn()) {
+ if(g15Guc70E4 && g15V8hOn() && (g15V8hFastOn() || g15M3On())) {   // modo 3: a bomba acorda pelo stamp
   KernelPatcher::RouteRequest sig("__ZN16IntelAccelerator17signalStampUpdateERK8IGBitSetILm64EE",g15V8hSigStampWrap,g15V8hSigStampOrg);
   const bool ok=patcher.routeMultiple(index,&sig,1,address,size);patcher.clearError();
   IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70SigPatch",ok?"Ready":"Failed");
