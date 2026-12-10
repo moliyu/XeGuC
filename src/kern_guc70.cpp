@@ -563,6 +563,7 @@ SYSCTL_PROC(_debug,OID_AUTO,g15g70slpc_info,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LO
 // pendente (baixo), 14 alto | n de BB_START << 16, 15 onde cai a VA: 1 no batch pendente (+1 MB), 2 no BBADDR do motor
 // (+1 MB), 3 no anel (GGTT), 0 nenhum, 0xFF contexto sumido; 16/17 PDP0 (PML4) da imagem (baixo, alto), 18 RING_START
 // do motor no G2H (contexto que estava no motor), 19 reservado.
+static uint8_t *g15E7Accel {};
 static uint32_t g15E8CatLog[8*20+4] {};
 static uint32_t g15E8CatPp[8*16] {};   // 10/12: ver g15RelLog
 static uint32_t g15E8CatUn[8*16] {};   // 10/12 v5: ver g15UnLog
@@ -2114,6 +2115,11 @@ static bool g15E4Tick() {
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70Cat",g15E8CatLog,sizeof(g15E8CatLog));
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70CatPp",g15E8CatPp,sizeof(g15E8CatPp));
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70CatUn",g15E8CatUn,sizeof(g15E8CatUn));
+ // 10/12: prazo do IOAccelEventMachine2::waitForStamp (IOAcceleratorFamily2 0x1299c): 1 s, e se o stamp nao andou mais
+ // (accel+0xCF0 - 1) s; vencido, devolve 0xE00002D6 e o finishEvent segue para o release_pte (unmap com trabalho em voo).
+ // accel+0xDC8 = contador de deviceTerminated (faz a espera devolver sucesso). Publica os dois (so leitura).
+ if(g15E7Accel){uint32_t ac[2] {*reinterpret_cast<volatile uint32_t *>(g15E7Accel+0xCF0),*reinterpret_cast<volatile uint32_t *>(g15E7Accel+0xDC8)};
+  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70AccelWait",ac,sizeof(ac));}
  if(g15RelN)IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70Rel",g15RelSt,sizeof(g15RelSt));
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70SemW",g15SemW,sizeof(g15SemW));
  if(g15SLOn())g15SLSample();
@@ -2661,7 +2667,7 @@ static void (*g15AccelTransferOwn)(void *accel,const void *buf,int dir) {};
 static void *g15Ads70Buf {};
 // Etapa 7: o que a recuperacao precisa do ADS (golden, regset, dados privados) e o firmware num buffer GGTT proprio
 // (o da Apple e solto no fim do loadGuCBinary).
-static uint8_t *g15E7AdsVa {}, *g15E7Accel {}, *g15E7FwVa {};
+static uint8_t *g15E7AdsVa {}, *g15E7FwVa {};   // g15E7Accel: declarado junto do g15E8CatLog
 static uint32_t g15E7GoldOff {}, g15E7RegOff {}, g15E7PrivOff {}, g15E7PrivSz {};
 static uint64_t g15E7FwG {};
 // Etapa 6 do GuC 70: lista de save/restore de MMIO por motor no ADS (i915 guc_mmio_regset_init / guc_mmio_reg_state_init).
@@ -4820,6 +4826,7 @@ __attribute__((noinline)) static void g15Sched4Diag(KernelPatcher &patcher,size_
   const bool ok=patcher.routeMultiple(index,&et,1,address,size);patcher.clearError();
   IORegistryEntry::getRegistryRoot()->setProperty("G15GucHangRouted",ok);
  }
+ {uint64_t tb=static_cast<uint64_t>(address); IORegistryEntry::getRegistryRoot()->setProperty("G15TglBase",&tb,sizeof(tb));}   // base real do AppleIntelTGLGraphics (vigia: deslocamento do kASLR)
  if(g15Guc70E4 && g15RelOn()) {   // 10/12: (des)mapeamentos do PPGTT para o CAT
   KernelPatcher::RouteRequest rr[] {{"__ZN31IGHardwarePerProcessPageTable6410unmapRangeERK14IGAddressRange",g15RelUnmap,g15RelOrg[0]},
    {"__ZN31IGHardwarePerProcessPageTable648mapRangeERK14IGAddressRangeyy",g15RelMap,g15RelOrg[1]},
