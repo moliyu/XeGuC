@@ -355,13 +355,19 @@ static bool g15M3Try(struct G15E4Ctx *e,uint32_t from,uint32_t tail);
 static void g15M3Pump();
 static void g15M3FlyClear();
 static void g15M3FlyDrop(const struct G15E4Ctx *e);
+static void g15M3Shot();
+// v2: fotos da fila (4 ultimas), tiradas no soltar-todos antes de zerar: G15Guc70M3Snap (g15M3SnW dw cada; formato no g15M3Shot)
+static constexpr uint32_t g15M3SnW=4+16*8+32*8;
+static uint32_t g15M3Snap[4][g15M3SnW] {}; static uint32_t g15M3SnN {}, g15M3SnPub {};
+static uint32_t g15TrPub {};   // rastro congelado ja publicado
 static volatile uint64_t g15M3CrossMask {};
 // G15Guc70M3: 0 ligado, 1 trechos retidos (contexto novo na fila), 2 trechos apensados (contexto ja retido), 3 soltos pela
 // bomba, 4 enviados direto (indice livre), 5 enviados sem escrita no proprio indice (nao entram em voo), 6 sem indice ou
 // varredura falhou (vao sem ordem), 7 cabecas retidas por espera de outro indice, 8 esperas entre indices vencidas (100 ms),
 // 9 em voo soltos por contexto que saiu, 10 em voo vencidos (5 s e anel vazio), 11 tabela cheia (vai direto), 12 noserial aplicado
 // (0x5E10), 13 maior retido, 14 esperas do proprio indice vistas (sobra do serializeSubmission), 15 limpezas do em voo
-static uint32_t g15M3St[16] {};
+// v2: 16 trechos do mesmo contexto em voo enviados direto, 17 idem soltos pela bomba, 18 fotos da fila (G15Guc70M3Snap)
+static uint32_t g15M3St[20] {};
 static bool g15V8hOn();
 static bool g15V8hHeld(const struct G15E4Ctx *e);
 static uint32_t g15V8hEnd(const struct G15E4Ctx *e);
@@ -2087,7 +2093,12 @@ static bool g15E4Tick() {
   IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70Capture",cap,32+g15CapLen);}
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70V8h",g15V8HSt,sizeof(g15V8HSt));
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70V8hFast",g15V8hFastSt,sizeof(g15V8hFastSt));
- if(g15M3On()){g15M3St[0]=1;g15M3St[12]=g15V8C[9];IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70M3",g15M3St,sizeof(g15M3St));}
+ if(g15M3On()){g15M3St[0]=1;g15M3St[12]=g15V8C[9];IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70M3",g15M3St,sizeof(g15M3St));
+  const uint32_t sn=__atomic_load_n(&g15M3SnN,__ATOMIC_ACQUIRE);
+  if(sn!=g15M3SnPub){g15M3SnPub=sn; IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70M3Snap",g15M3Snap,sizeof(g15M3Snap));
+   IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70M3SnapN",&g15M3SnPub,sizeof(g15M3SnPub));}
+  if(g15TrFrozen && !g15TrPub){g15TrPub=1; IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70Trace",g15TrF,sizeof(g15TrF));
+   IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70TraceI",&g15TrFI,sizeof(g15TrFI));}}   // v2: a vigia publica (10 s)
  g15E7HtFixOn();
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70E7HtFix",g15E7HtFixSt,sizeof(g15E7HtFixSt));
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70Rps",g15E6Rps,sizeof(g15E6Rps));
@@ -3486,7 +3497,7 @@ static void g15V8hGo(G15E4Ctx *e,uint32_t t,uint64_t held) {
  if(!g15E7Dead && g15E7Alive(e)){g15FinWait(e); g15E4Run(e,t);}   // v8h37c: a soltura tambem espera o fechamento
 }
 static void g15V8hReleaseAll() {   // sob g15E4Lock
- if(g15M3On())g15M3FlyClear();   // modo 3: recuperacao/recarga zera os em voo
+ if(g15M3On()){g15M3Shot(); g15M3FlyClear();}   // modo 3: foto da fila (v2) e recuperacao/recarga zera os em voo
  if(!g15V8HN)return;
  const uint64_t now=g15V8hNow();
  while(g15V8HN){auto &h=g15V8H[g15V8HN-1]; ++g15V8HSt[3]; if(auto e=g15E4Find(h.hc)){XEGUCV8HFast::clearOwnSent(e->ownIdx,e->ownSent);g15V8hGo(e,h.tail,now-h.t0);} g15V8hDel(&h);}
@@ -3608,6 +3619,43 @@ static void g15M3FlyMark(uint32_t idx,const G15E4Ctx *e,const XEGUCV8HFast::M3Sc
 }
 static void g15M3FlyClear() {memset(g15M3Fly,0,sizeof(g15M3Fly)); ++g15M3St[15];}
 static void g15M3FlyDrop(const G15E4Ctx *e) {for(auto &f:g15M3Fly)if(f.busy && f.hc==e->hc){f.busy=0;++g15M3St[9];}}
+// v2: foto da fila (sob g15E4Lock, no soltar-todos, antes de zerar). Distingue no proximo hang "trabalho retido no host"
+// de "contexto solto que o GuC nao rodou" (anel com trabalho e motor parado). Formato (dw):
+//  cabecalho 0 ms (32 bits), 1 E7Busy | E7Dead<<1 | E7Trig<<8 | n<<16 (numero da foto), 2 em voo, 3 retidos
+//  em voo (16 x 8): idx, id | st<<16 | cls<<24, valor esperado, slot agora, idade ms, head da LRC, tail da LRC, pid
+//  retidos (32 x 8): idx, id | st<<16 | cls<<24, pid, trechos, sq da cabeca, idade ms, esperas da cabeca em outros
+//  indices ainda nao cumpridas (mascara 0-31, 32-63)
+// Congela tambem o rastro (G15Guc70Trace) na 1a foto com algo na fila. A vigia publica na volta seguinte (10 s).
+static void g15M3Shot() {
+ uint32_t nf=0, nh=0;
+ for(auto &f:g15M3Fly)if(f.busy)++nf;
+ if(!nf && !g15V8HN)return;
+ const uint64_t now=g15V8hNow();
+ const uint32_t n=__atomic_load_n(&g15M3SnN,__ATOMIC_RELAXED);
+ uint32_t *o=g15M3Snap[n&3]; memset(o,0,sizeof(g15M3Snap[0]));
+ auto idOf=[](const G15E4Ctx *e){return e?(static_cast<uint32_t>(e->id)|(static_cast<uint32_t>(e->st)<<16)|(static_cast<uint32_t>(e->cls)<<24)):0xFFFFFFFFU;};
+ nf=0;
+ for(uint32_t x=0;x<64 && nf<16;++x) {
+  auto &f=g15M3Fly[x]; if(!f.busy)continue;
+  uint32_t *w=o+4+nf*8, v=0; auto e=g15E4Find(f.hc);
+  w[0]=x; w[1]=idOf(e); w[2]=f.val; w[3]=g15M3Slot(x,v)?v:0xFFFFFFFFU; w[4]=static_cast<uint32_t>((now-f.t)/1000000ULL);
+  if(e && e->cpu){g15E7Flush(e->cpu+0x1000/4,0x40); w[5]=e->cpu[0x1014/4]; w[6]=e->cpu[0x101C/4]; w[7]=e->pid;}
+  ++nf;
+ }
+ for(uint32_t i=0;i<g15V8HN && nh<32;++i) {
+  auto &h=g15V8H[i]; uint32_t *w=o+4+16*8+nh*8; auto e=g15E4Find(h.hc);
+  w[0]=h.waitIdx; w[1]=idOf(e); w[2]=e?e->pid:0; w[3]=h.n; w[4]=h.sq[0]; w[5]=static_cast<uint32_t>((now-h.t0)/1000000ULL);
+  if(e && h.waitIdx<64) {
+   const auto s=g15M3Scan(e,h.seg[0],h.n>1?h.seg[1]:h.tail,h.waitIdx); uint64_t wm=0;
+   if(s.parseOk && !g15M3WaitsOk(s,wm)){w[6]=static_cast<uint32_t>(wm); w[7]=static_cast<uint32_t>(wm>>32);}
+  }
+  ++nh;
+ }
+ o[0]=static_cast<uint32_t>(now/1000000ULL); o[1]=(g15E7Busy?1U:0U)|(g15E7Dead?2U:0U)|((g15E7Trig&0xFF)<<8)|((n&0xFFFF)<<16);
+ o[2]=nf; o[3]=nh;
+ __atomic_store_n(&g15M3SnN,n+1,__ATOMIC_RELEASE); ++g15M3St[18];
+ g15TraceFreeze();
+}
 // trecho novo [from,tail) de e: retem? (sob g15E4Lock)
 static bool g15M3Try(G15E4Ctx *e,uint32_t from,uint32_t tail) {
  g15V8NoSerial();   // o mais cedo possivel (a vigia tambem aplica)
@@ -3621,10 +3669,17 @@ static bool g15M3Try(G15E4Ctx *e,uint32_t from,uint32_t tail) {
  if(!s.parseOk){++g15M3St[6];return false;}   // sem indice ou anel ilegivel: vai sem ordem (como antes)
  for(uint32_t k=0;k<s.nWait;++k)if(s.wait[k].idx==static_cast<uint32_t>(idx))++g15M3St[14];
  const uint64_t now=g15V8hNow();
- bool busy=!g15M3FlyFree(static_cast<uint32_t>(idx),now);
+ // v2: o em voo do indice e deste mesmo contexto -> passa (o anel da LRC ja executa em ordem; o slot nao volta)
+ const bool flyBusy=!g15M3FlyFree(static_cast<uint32_t>(idx),now);
+ const bool same=flyBusy && g15M3Fly[idx].hc==e->hc;
+ bool busy=flyBusy && !same;
  for(uint32_t i=0;i<g15V8HN && !busy;++i)if(g15V8H[i].waitIdx==static_cast<uint8_t>(idx))busy=true;   // FIFO: ha fila
  uint64_t wm=0; const bool cross=g15M3CrossOn() && !g15M3WaitsOk(s,wm);
- if(!busy && !cross){g15M3FlyMark(static_cast<uint32_t>(idx),e,s,now); ++g15M3St[4]; return false;}
+ if(!busy && !cross) {
+  if(same){if(s.hasOwnWrite){g15M3Fly[idx].val=s.ownWriteVal; g15M3Fly[idx].t=now;} ++g15M3St[16];}
+  else {g15M3FlyMark(static_cast<uint32_t>(idx),e,s,now); ++g15M3St[4];}
+  return false;
+ }
  if(g15V8HN>=64){++g15M3St[11];return false;}
  auto &h=g15V8H[g15V8HN++]; h.hc=e->hc; h.tail=tail; h.n=1; h.seg[0]=from; h.sq[0]=sq; h.t0=h.tser=now;
  h.waitIdx=static_cast<uint8_t>(idx);
@@ -3653,8 +3708,11 @@ static void g15M3Pump() {   // sob g15E4Lock
   }
   bool moved=false; cm=0;
   for(uint32_t x=0;x<64 && !moved;++x) {
-   if(best[x]<0 || !g15M3FlyFree(x,now))continue;
-   auto &h=g15V8H[best[x]]; G15E4Ctx *e=g15E4Find(h.hc); if(!e)continue;
+   if(best[x]<0)continue;
+   auto &h=g15V8H[best[x]];
+   const bool same=!g15M3FlyFree(x,now) && g15M3Fly[x].hc==h.hc;   // v2: em voo do mesmo contexto nao segura
+   if(g15M3Fly[x].busy && !same)continue;
+   G15E4Ctx *e=g15E4Find(h.hc); if(!e)continue;
    const uint32_t to=h.n>1?h.seg[1]:h.tail;
    const auto s=g15M3Scan(e,h.seg[0],to,static_cast<int32_t>(x));
    uint64_t wm=0;
@@ -3664,7 +3722,9 @@ static void g15M3Pump() {   // sob g15E4Lock
     ++g15M3St[8];   // 100 ms: vai assim mesmo (o GuC preempta pelo tempo)
    }
    g15V8hGo(e,to,now-h.t0); ++g15M3St[3]; ++g15V8HSt[2];
-   if(s.parseOk)g15M3FlyMark(x,e,s,now); else ++g15M3St[6];
+   if(!s.parseOk)++g15M3St[6];
+   else if(same){if(s.hasOwnWrite){g15M3Fly[x].val=s.ownWriteVal; g15M3Fly[x].t=now;} ++g15M3St[17];}
+   else g15M3FlyMark(x,e,s,now);
    if(h.n>1){for(uint32_t j=1;j<h.n;++j){h.seg[j-1]=h.seg[j]; h.sq[j-1]=h.sq[j];} --h.n; h.t0=h.tser=now;}
    else g15V8hDel(&h);
    moved=true;
@@ -4393,7 +4453,7 @@ static void g15E7Fire(thread_call_param_t,thread_call_param_t) {
  g15E8Signal();   // etapa 8: stamps concluidos (desregistro, banimento) avisados a Apple, fora da trava
  if(g15HrN)IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70HangRegs",g15Hr,sizeof(g15Hr));   // v8h9
  if(g15HrN)IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70HangX",g15HrX,sizeof(g15HrX));   // v8h30
- if(g15TrFrozen){static uint32_t pub {}; if(!pub){pub=1; IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70Trace",g15TrF,sizeof(g15TrF));
+ if(g15TrFrozen){if(!g15TrPub){g15TrPub=1; IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70Trace",g15TrF,sizeof(g15TrF));
   IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70TraceI",&g15TrFI,sizeof(g15TrFI));}}   // v8h38
  if(g15HrN){IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70HangHwsp",g15HrHw,sizeof(g15HrHw));
   IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70HangHwspH",g15HrHwH,sizeof(g15HrHwH));
