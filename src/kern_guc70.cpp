@@ -564,6 +564,37 @@ SYSCTL_PROC(_debug,OID_AUTO,g15g70slpc_info,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LO
 // (+1 MB), 3 no anel (GGTT), 0 nenhum, 0xFF contexto sumido; 16/17 PDP0 (PML4) da imagem (baixo, alto), 18 RING_START
 // do motor no G2H (contexto que estava no motor), 19 reservado.
 static uint8_t *g15E7Accel {};
+// Passo 2 do plano de 09/12, etapa 1 (10/12; docs/engenharia/igguc-interface.md "Passo 2"): -xeguc-modo3 (o WEX do ramo
+// modo3-oficial pede GraphicsSchedulerSelect = 3). O escalonador 3 (IGGuC) carrega o firmware da Apple pelo proprio
+// loadBinary; aqui o IGGuC::loadFirmware cria o IGHardwareGuC do modo 4 (IGHardwareGuC::withOptions(accel), a carga do
+// GuC 70 que o XeGuC ja engancha) e o IGGuC::sendHostToGucMessage vira stub (sucesso, sem chamar o bloco nem tocar no
+// 0xC180/0x1901F0): so conta as acoes. Sem envio de trabalho ainda (IGGuC::push e a etapa 2).
+// G15M3Oficial: 0 chamadas do loadFirmware, 1 IGHardwareGuC criado, 2 mensagens, 3 ultima acao | flags<<16 (alto),
+// 4 mascara das acoes vistas (bit = acao), 5 chamadas com bloco, 6 chamadas do canLoadFirmware.
+static bool g15M3oOn() {static int v=-1; if(v<0)v=checkKernelArgument("-xeguc-modo3")?1:0; return v==1;}
+static void *(*g15M3oWith)(void *accel) {};
+static void *g15M3oHw {};
+static uint32_t g15M3oSt[8] {};
+static bool g15M3oLoadFw(void *igguc) {
+ ++g15M3oSt[0];
+ void *accel=igguc?*reinterpret_cast<void **>(static_cast<uint8_t *>(igguc)+0x10):nullptr;
+ if(!g15M3oHw && g15M3oWith && accel)g15M3oHw=g15M3oWith(accel);
+ g15M3oSt[1]=g15M3oHw?1:0;
+ IORegistryEntry::getRegistryRoot()->setProperty("G15M3Oficial",g15M3oSt,sizeof(g15M3oSt));
+ return g15M3oHw!=nullptr;
+}
+// IGGuC::canLoadFirmware (estatico) reseta o GuC (GDRST 0x941C) e mexe no 0xC0F4/0xC0F8 do firmware da Apple; o do
+// modo 4 (IGScheduler4::canLoadFirmware) so devolve true. Aqui igual ao modo 4.
+static bool g15M3oCanLoad(void *) {++g15M3oSt[6];return true;}
+static bool g15M3oSend(void *igguc,const void *msg,uint32_t flags,void *blk) {
+ (void)igguc;
+ const uint32_t a=msg?*static_cast<const uint16_t *>(msg):0xFFFFU;
+ __atomic_add_fetch(&g15M3oSt[2],1,__ATOMIC_RELAXED);
+ g15M3oSt[3]=(a&0xFFFF)|(flags&0xFFFF0000U);
+ if(a<32)__atomic_or_fetch(&g15M3oSt[4],1U<<a,__ATOMIC_RELAXED);
+ if(blk)__atomic_add_fetch(&g15M3oSt[5],1,__ATOMIC_RELAXED);
+ return true;
+}
 static uint32_t g15E8CatLog[8*20+4] {};
 static uint32_t g15E8CatPp[8*16] {};   // 10/12: ver g15RelLog
 static uint32_t g15E8CatUn[8*16] {};   // 10/12 v5: ver g15UnLog
@@ -2118,6 +2149,7 @@ static bool g15E4Tick() {
  // 10/12: prazo do IOAccelEventMachine2::waitForStamp (IOAcceleratorFamily2 0x1299c): 1 s, e se o stamp nao andou mais
  // (accel+0xCF0 - 1) s; vencido, devolve 0xE00002D6 e o finishEvent segue para o release_pte (unmap com trabalho em voo).
  // accel+0xDC8 = contador de deviceTerminated (faz a espera devolver sucesso). Publica os dois (so leitura).
+ if(g15M3oOn())IORegistryEntry::getRegistryRoot()->setProperty("G15M3Oficial",g15M3oSt,sizeof(g15M3oSt));
  if(g15E7Accel){uint32_t ac[2] {*reinterpret_cast<volatile uint32_t *>(g15E7Accel+0xCF0),*reinterpret_cast<volatile uint32_t *>(g15E7Accel+0xDC8)};
   IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70AccelWait",ac,sizeof(ac));}
  if(g15RelN)IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70Rel",g15RelSt,sizeof(g15RelSt));
@@ -4826,7 +4858,16 @@ __attribute__((noinline)) static void g15Sched4Diag(KernelPatcher &patcher,size_
   const bool ok=patcher.routeMultiple(index,&et,1,address,size);patcher.clearError();
   IORegistryEntry::getRegistryRoot()->setProperty("G15GucHangRouted",ok);
  }
- {uint64_t tb=static_cast<uint64_t>(address); IORegistryEntry::getRegistryRoot()->setProperty("G15TglBase",&tb,sizeof(tb));}   // base real do AppleIntelTGLGraphics (vigia: deslocamento do kASLR)
+ {uint64_t tb=static_cast<uint64_t>(address); IORegistryEntry::getRegistryRoot()->setProperty("G15TglBase",&tb,sizeof(tb));}
+ if(g15M3oOn()) {   // passo 2, etapa 1: IGGuC (escalonador 3) sobre o GuC 70
+  g15M3oWith=reinterpret_cast<void *(*)(void *)>(patcher.solveSymbol<mach_vm_address_t>(index,"__ZN13IGHardwareGuC11withOptionsEP16IntelAccelerator",address,size));
+  patcher.clearError();
+  KernelPatcher::RouteRequest rq[] {{"__ZN5IGGuC12loadFirmwareEv",g15M3oLoadFw},
+   {"__ZN5IGGuC20sendHostToGucMessageEPK18IGHostToGucMessagejU13block_pointerFvvE",g15M3oSend},
+   {"__ZN5IGGuC15canLoadFirmwareEP22IOGraphicsAccelerator2",g15M3oCanLoad}};
+  const bool ok=g15M3oWith && patcher.routeMultiple(index,rq,3,address,size);patcher.clearError();
+  IORegistryEntry::getRegistryRoot()->setProperty("G15M3OficialPatch",ok?"Ready":"Failed");
+ }   // base real do AppleIntelTGLGraphics (vigia: deslocamento do kASLR)
  if(g15Guc70E4 && g15RelOn()) {   // 10/12: (des)mapeamentos do PPGTT para o CAT
   KernelPatcher::RouteRequest rr[] {{"__ZN31IGHardwarePerProcessPageTable6410unmapRangeERK14IGAddressRange",g15RelUnmap,g15RelOrg[0]},
    {"__ZN31IGHardwarePerProcessPageTable648mapRangeERK14IGAddressRangeyy",g15RelMap,g15RelOrg[1]},
