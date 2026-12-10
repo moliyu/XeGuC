@@ -354,8 +354,10 @@ static bool g15E7HtFixOn() {static int v=-1;if(v<0){v=checkKernelArgument("-xegu
 // nao vem mais junto (quebra o display no modo 4: IGScheduler4::signalDisplayStampUpdate vazio, docs/engenharia/
 // igguc-interface.md); com o layout SCI o indice e um por motor e a fila e unica por motor. -xeguc-fifo-sci0 junta o SCI0.
 // 10/12 (passo 2, etapa 2 v3): no modo 3 oficial (-xeguc-modo3) a fila FIFO por indice liga por padrao: e o papel da
-// fila do firmware da Apple (um item por vez por indice, na ordem do push). Aqui o indice e por tarefa (o do bind), nao
-// um por motor como no passo 1. -xeguc-modo3-nofifo desliga (como a etapa 2 v1).
+// fila do firmware da Apple (um item por vez por indice, na ordem do push). O indice e o do bind: IGGuC::getNextStampIndex
+// da a cada canal novo o proximo de um rodizio por motor (kIGHwCsDesc +0x59/+0x5d: RCS 0-23 em 4 grupos por prioridade,
+// CCS 24-31, BCS 32-35, VCS0 36-43, VCS2 44-51, VECS 52-59; display 60), nao um por motor como no layout SCI do passo 1.
+// -xeguc-modo3-nofifo desliga (como a etapa 2 v1).
 static bool g15M3On() {static int v=-1;if(v<0)v=(checkKernelArgument("-xeguc-fifo") ||
  (checkKernelArgument("-xeguc-modo3") && !checkKernelArgument("-xeguc-modo3-nofifo")))?1:0;return v!=0;}
 static bool g15M3Try(struct G15E4Ctx *e,uint32_t from,uint32_t tail);
