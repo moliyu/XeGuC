@@ -3545,7 +3545,10 @@ static void g15V8Skip(G15E4Ctx *e,uint32_t h,uint32_t t) {
 // nao prende o motor. Espera retida ha mais de 100 ms passa pelo g15V8Ser (valor de contexto morto -> rebaixa). Recuperacao,
 // restart, troca de LRCA/solta e recarga soltam tudo antes (o caminho antigo enxerga o anel inteiro). -wex-g15-guc70-nohold.
 struct G15V8H {uint64_t hc; uint32_t tail, n; uint64_t t0, tser; uint8_t waitIdx; uint32_t seg[512]; uint32_t sq[512];};   // modo 3: sq = ordem de chegada do trecho, waitIdx = indice proprio   // v8h3: 512 (60 enchia na Galeria)   // hc: a tabela G15E4Ctx desloca no erase
-static G15V8H g15V8H[64]; static uint32_t g15V8HN;   // g15V8hSerNow: um contexto saiu (valores podem ter se perdido)
+// v12 (12/12): 64 -> 256. O panic da janela (18:09) teve 311 envios que passaram sem ordem com a fila cheia (64
+// contextos) e depois a fila em ciclo; no boot seguinte, sem fila cheia, o mesmo teste nao travou.
+constexpr uint32_t kG15V8HMax=256;
+static G15V8H g15V8H[kG15V8HMax]; static uint32_t g15V8HN;   // g15V8hSerNow: um contexto saiu (valores podem ter se perdido)
 static volatile uint64_t g15V8hWaitMask {};
 static volatile uint32_t g15V8hIrqPending {};
 static mach_vm_address_t g15V8hSigStampOrg {};
@@ -3605,7 +3608,7 @@ static bool g15V8hTry(G15E4Ctx *e,uint32_t from,uint32_t tail) {
   if(XEGUCV8HFast::canSelfBypass(fast,e->st==3,e->ownIdx,e->ownSent,idx,scan.waitVal)) {
    ++g15V8hFastSt[0];
   } else {
-   if(g15V8HN>=64){++g15V8HSt[7];XEGUCV8HFast::clearOwnSent(e->ownIdx,e->ownSent);return false;}
+   if(g15V8HN>=kG15V8HMax){++g15V8HSt[7];XEGUCV8HFast::clearOwnSent(e->ownIdx,e->ownSent);return false;}
    auto &h=g15V8H[g15V8HN++]; h.hc=e->hc; h.tail=tail; h.n=1; h.seg[0]=from; h.t0=h.tser=g15V8hNow();
    h.waitIdx=(idx>=0 && idx<64)?static_cast<uint8_t>(idx):0xFFU;
    ++g15V8HSt[0]; g15V8HSt[5]=g15V8HN; if(g15V8HN>g15V8HSt[6])g15V8HSt[6]=g15V8HN;
@@ -3710,6 +3713,10 @@ static bool g15M3Slot(uint32_t idx,uint32_t &v) {
  if(!em || idx>=64)return false;
  auto slots=*reinterpret_cast<volatile uint32_t *volatile **>(em+0x28); volatile uint32_t *slot=slots?slots[idx]:nullptr;
  if(!slot)return false;
+ // v12: le a linha da memoria (o anel e a imagem ja passam por clflush; um valor velho no cache da CPU parece
+ // espera nunca cumprida com a GPU ociosa, o quadro do panic da janela). -xeguc-modo3-noslotflush desliga.
+ static int fl=-1; if(fl<0)fl=checkKernelArgument("-xeguc-modo3-noslotflush")?0:1;
+ if(fl){g15Clf(reinterpret_cast<volatile uint8_t *>(slot)); __asm__ volatile("mfence":::"memory");}
  v=*slot; return true;
 }
 static XEGUCV8HFast::M3Scan g15M3Scan(const G15E4Ctx *e,uint32_t from,uint32_t to,int32_t idx) {
@@ -3827,7 +3834,7 @@ static bool g15M3Try(G15E4Ctx *e,uint32_t from,uint32_t tail) {
   else {g15M3FlyMark(static_cast<uint32_t>(idx),e,s,now); ++g15M3St[4];}
   return false;
  }
- if(g15V8HN>=64){++g15M3St[11];return false;}
+ if(g15V8HN>=kG15V8HMax){++g15M3St[11];return false;}
  auto &h=g15V8H[g15V8HN++]; h.hc=e->hc; h.tail=tail; h.n=1; h.seg[0]=from; h.sq[0]=sq; h.t0=h.tser=now;
  h.waitIdx=static_cast<uint8_t>(idx);
  ++g15M3St[1]; g15V8HSt[5]=g15V8HN; if(g15V8HN>g15M3St[13])g15M3St[13]=g15V8HN;
@@ -3848,10 +3855,10 @@ static void g15M3Pump() {   // sob g15E4Lock
  }
  uint64_t cm=0;
  for(uint32_t guard=0;guard<256 && g15V8HN;++guard) {
-  int8_t best[64]; memset(best,-1,sizeof(best));   // cabeca de cada indice = trecho mais antigo (menor sq)
+  int16_t best[64]; memset(best,-1,sizeof(best));   // cabeca de cada indice = trecho mais antigo (menor sq)
   for(uint32_t i=0;i<g15V8HN;++i) {
    const uint32_t x=g15V8H[i].waitIdx; if(x>=64)continue;
-   if(best[x]<0 || static_cast<int32_t>(g15V8H[i].sq[0]-g15V8H[best[x]].sq[0])<0)best[x]=static_cast<int8_t>(i);
+   if(best[x]<0 || static_cast<int32_t>(g15V8H[i].sq[0]-g15V8H[best[x]].sq[0])<0)best[x]=static_cast<int16_t>(i);
   }
   bool moved=false; cm=0;
   for(uint32_t x=0;x<64 && !moved;++x) {
