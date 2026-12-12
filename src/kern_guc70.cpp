@@ -4726,6 +4726,8 @@ static uint64_t g15EvtTimeoutWrap(void *self,uint64_t idx,uint64_t c,uint64_t d,
   // (~4 voltas/s); no panic tambem 10 (o 0 e do framebuffer; docs/engenharia/mapa-donos.md).
   const uint32_t fwb=g15Guc70E4?0x400U:0x1U;   // fora do modo 70 fica como antes (nao solta)
   w(0xA188,(fwb<<16)|fwb);w(0xA278,(fwb<<16)|fwb);w(0xA540,(fwb<<16)|fwb);w(0xA560,(fwb<<16)|fwb);IODelay(200);
+  // v7 (12/12): espera o ack do render (0xD84) e do GT (0x130044); o RCS lia 0 em todos os panics do modo 3
+  uint32_t fwAck=0; for(int i=0;i<500;++i){if((r(0xD84)&fwb) && (r(0x130044)&fwb)){fwAck=1;break;} IODelay(10);}
   struct E{const char *n;uint32_t b;};
   static const E eng[] {{"RCS",0x2000},{"BCS",0x22000},{"VCS",0x1C0000}};
   uint32_t v[3][9];
@@ -4742,7 +4744,7 @@ static uint64_t g15EvtTimeoutWrap(void *self,uint64_t idx,uint64_t c,uint64_t d,
   if(m3Panic) {   // modo 3 oficial (10/12 v2 da etapa 2): contadores + motores no N-esimo eventTimeout
    // v4: foto da fila (g15M3Shot) no texto: em voo = idx:valor esperado/slot agora/idade ms/pid; retidos =
    // idx:pid/trechos/idade ms/indices de outras esperas ainda nao cumpridas (mascara 0-31 | 32-63)
-   static char fq[1400]; fq[0]=0;
+   static char fq[2000]; fq[0]=0;
    if(g15M3On()) {
     g15M3Shot();
     const uint32_t *o=g15M3Snap[(__atomic_load_n(&g15M3SnN,__ATOMIC_RELAXED)-1)&3];
@@ -4763,7 +4765,25 @@ static uint64_t g15EvtTimeoutWrap(void *self,uint64_t idx,uint64_t c,uint64_t d,
      const uint32_t hd=e->cpu[0x1014/4]&0x1FFFFC, tl=e->cpu[0x101C/4]&0x1FFFF8; uint32_t sz=0;
      auto r=g15E7Ring(e,sz); uint32_t d[4] {};
      if(r && sz){for(uint32_t k=0;k<4;++k)d[k]=r[((hd&(sz-1))/4+k)&(sz/4-1)];}
-     L+=static_cast<size_t>(snprintf(fq+L,sizeof(fq)-L," %x:c%x %x/%x %08x %x %x %x",x,e->cls,hd,tl,d[0],d[1],d[2],d[3]));
+     L+=static_cast<size_t>(snprintf(fq+L,sizeof(fq)-L," %x:c%x %x/%x %08x %x %x %x st%u id%x ts%u",x,e->cls,hd,tl,d[0],d[1],d[2],d[3],
+      e->st,e->id,e->ts));
+    }
+    // v7: quem esta em cada motor (RING_START base+0x38 = CTX_RING_START da imagem +0x1024), RING_CTL (bit 10 = semaforo),
+    // EXECLIST_STATUS, e os G2H de reset/falha do GuC (g15E7: 5 CONTEXT_RESET, 7 ENGINE_FAILURE, 10 recuperacoes, 0 CAT)
+    if(m) {
+     auto rr=[&](uint32_t a){return *reinterpret_cast<volatile uint32_t *>(m+a);};
+     static const uint32_t eb2[3] {0x2000,0x22000,0x1C0000};
+     L+=static_cast<size_t>(snprintf(fq+L,sizeof(fq)-L," | fw%u now%u motores:",fwAck,static_cast<uint32_t>(g15E8Now()/1000000000ULL)));
+     for(uint32_t q=0;q<3 && L<sizeof(fq)-90;++q) {
+      const uint32_t b=eb2[q], rs=rr(b+0x38), ctl=rr(b+0x3C), hh=rr(b+0x34)&0x1FFFFC, tt=rr(b+0x30)&0x1FFFF8, es=rr(b+0x234);
+      uint32_t who=0xFFFF, wpid=0, wst=0, wd=0;
+      for(uint32_t i=0;i<g15E4TabN && rs;++i){const auto &c=g15E4Tab[i]; if(!c.st || !c.cpu)continue;
+       if((c.cpu[0x1024/4]&~0xFFFU)==(rs&~0xFFFU)){who=c.id;wpid=c.pid;wst=c.st;uint32_t sz=0;auto rg=g15E7Ring(&c,sz);
+        if(rg && sz)wd=rg[((hh&(sz-1))/4)&(sz/4-1)];break;}}
+      L+=static_cast<size_t>(snprintf(fq+L,sizeof(fq)-L," %u:rs%x ctl%x h%x t%x es%x id%x/%u/st%u dw%08x",q,rs,ctl,hh,tt,es,who,wpid,wst,wd));
+     }
+     L+=static_cast<size_t>(snprintf(fq+L,sizeof(fq)-L," | e7 cat%u reset%u(id%x) falha%u rec%u pend%u",g15E7[0],g15E7[5],g15E7[6],g15E7[7],g15E7[10],
+      static_cast<uint32_t>(g15E5PendOn)));
     }
    }
    const uint32_t *t=g15M3oSt,*e=g15M3oEt,*a=g15M3oAc;
