@@ -369,6 +369,7 @@ static void g15M3FlyClear();
 // parados no inicio do trecho, motores ociosos). -xeguc-modo3-nokick desliga.
 static void (*g15M3oKickFn)(void *) {}; static void (*g15M3oFwFn)(void *,bool,uint32_t) {}; static void *g15M3oAccel {};
 static uint32_t g15M3oKickN[2] {};
+static void g15M3oVigStart();   // v10: vigia do modo 3
 static bool g15M3oKickOn() {static int v=-1; if(v<0)v=checkKernelArgument("-xeguc-modo3-nokick")?0:1; return v==1;}
 static inline void g15M3oWake(bool on) {
  auto a=g15M3oAccel; if(!a || !g15M3oKickOn())return;
@@ -2197,6 +2198,7 @@ static bool g15E4Tick() {
  }
  if(!checkKernelArgument("-wex-g15-guc70-nowaread"))g15E6Tick(m);
  g15E6RpsStart();
+ g15M3oVigStart();   // v10 (so com -xeguc-modo3)
  if(!g15E7Busy)g15E7Golden();   // etapa 7: golden contexts no ADS (RCS da imagem segura da Apple; demais de um contexto ocioso)
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70E7",g15E7,sizeof(g15E7));
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70E8",g15E8,sizeof(g15E8));IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70V8",g15V8C,sizeof(g15V8C));
@@ -4741,7 +4743,7 @@ static void g15M3oSonda(uint32_t k) {
   for(uint32_t j=0;j<n && j<8;++j) {
    g15E4Want(0x1002,id[j],0); {const uint32_t q[3] {0x1001,id[j],0}; g15E4Send(q,3);}
    if(g15M3oWaitG2h(200))++g15M3oPr[4]; else if(miss<4)g15M3oPr[7]|=(id[j]&0xFFU)<<(8*miss++);
-   g15E4Want(0x1002,id[j],1); {const uint32_t q[3] {0x1001,id[j],1}; g15E4Send(q,3);}
+   g15E4Want(0x1002,id[j],1); __atomic_add_fetch(&g15E5PendOn,1,__ATOMIC_RELAXED); {const uint32_t q[3] {0x1001,id[j],1}; g15E4Send(q,3);}
    if(g15M3oWaitG2h(200))++g15M3oPr[5];
    g15E4Want(0,0);
    const uint32_t q2[2] {0x1000,id[j]}; g15E4Fast(q2,2);
@@ -4750,6 +4752,74 @@ static void g15M3oSonda(uint32_t k) {
   g15M3oPr[6]=moved();
  }
  IOLockUnlock(g15E4Lock);
+}
+// v10 (12/12, sonda da v9): reenviar SCHED_CONTEXT nao destrava (0/3), desligar/religar (MODE_SET 0/1) destrava todos
+// (3/3) e a maquina seguiu ~350 s ate o mesmo quadro voltar. Quadro: o motor esta com o contexto carregado e parado no
+// fim do que rodou (head = tail no motor), e a imagem dele ja tem trabalho novo (tail da LRC > tail do motor): o GuC nao
+// refaz a carga (lite restore) com o SCHED_CONTEXT. Vigia a cada 250 ms: por motor (RCS, BCS, VCS0, VECS0), se o motor
+// esta parado (head = tail, mesmo RING_START e mesmo head da volta anterior) e algum contexto ligado dessa classe tem
+// trabalho na LRC (head != tail) sem andar, desliga/religa esses contextos e manda SCHED_CONTEXT. -xeguc-modo3-novigia.
+// G15M3Vigia: 0 voltas, 1 motores parados com pendente, 2 contextos chutados, 3 MODE_DONE 0, 4 MODE_DONE 1,
+// 5 andaram na volta seguinte, 6 ultimo id, 7 ultima classe, 8 forcewake sem ack
+static thread_call_t g15M3oVigCall {};
+static uint32_t g15M3oVig[9] {};
+static uint32_t g15M3oVigRs[4] {}, g15M3oVigHd[4] {}, g15M3oVigN[4] {};
+static uint16_t g15M3oVigKid[16] {}; static uint32_t g15M3oVigKhd[16] {}, g15M3oVigKn {};
+static void g15M3oVigFire(thread_call_param_t,thread_call_param_t) {
+ auto m=g15HangMmio;
+ if(m && !g15E7Dead && g15E4Lock && g15Guc70E4) {
+  auto r=[&](uint32_t a){return *reinterpret_cast<volatile uint32_t *>(m+a);};
+  auto w=[&](uint32_t a,uint32_t v){*reinterpret_cast<volatile uint32_t *>(m+a)=v;};
+  ++g15M3oVig[0];
+  static const uint32_t fr[4] {0xA188,0xA278,0xA540,0xA560}, fa[4] {0x130044,0xD84,0xD50,0xD70};
+  constexpr uint32_t fb=0x2000U;   // bit 13 (mapa-donos: 0 framebuffer, 5 rps, 7 semkick, 10 panic, 11, 12 slpc)
+  for(auto f:fr)w(f,(fb<<16)|fb);
+  bool ack=false; for(int i=0;i<300 && !ack;++i){ack=true; for(auto a:fa)if(!(r(a)&fb)){ack=false;break;} if(!ack)IODelay(10);}
+  if(!ack)++g15M3oVig[8];
+  // andou desde o chute anterior?
+  if(g15M3oVigKn) {
+   IOLockLock(g15E4Lock);
+   for(uint32_t j=0;j<g15M3oVigKn;++j)for(uint32_t i=0;i<g15E4TabN;++i){auto &c=g15E4Tab[i];
+    if(c.st && c.cpu && c.id==g15M3oVigKid[j]){g15E7Flush(c.cpu+0x1000/4,0x40); if((c.cpu[0x1014/4]&0x1FFFFC)!=g15M3oVigKhd[j])++g15M3oVig[5]; break;}}
+   g15M3oVigKn=0; IOLockUnlock(g15E4Lock);
+  }
+  static const uint32_t eb[4] {0x2000,0x22000,0x1C0000,0x1C8000};
+  static const uint8_t cls[4] {0,3,1,2};
+  for(uint32_t q=0;q<4 && ack;++q) {
+   const uint32_t b=eb[q], rs=r(b+0x38), h=r(b+0x34)&0x1FFFFC, t=r(b+0x30)&0x1FFFF8, mi=r(b+0x9C);
+   // MI_MODE bit 9 = MODE_IDLE (o i915 usa para "motor ocioso"): com head = tail o motor ainda pode estar num batch longo
+   const bool parado=(h==t) && (mi&0x200U) && rs==g15M3oVigRs[q] && h==g15M3oVigHd[q];
+   g15M3oVigRs[q]=rs; g15M3oVigHd[q]=h;
+   if(!parado){g15M3oVigN[q]=0; continue;}
+   IOLockLock(g15E4Lock);
+   uint16_t id[8]; uint32_t hd[8], n=0;
+   for(uint32_t i=0;i<g15E4TabN && n<8;++i){auto &c=g15E4Tab[i]; if(c.st!=3 || c.cls!=cls[q] || !c.cpu || !g15E7Alive(&c))continue;
+    g15E7Flush(c.cpu+0x1000/4,0x40); const uint32_t ch=c.cpu[0x1014/4]&0x1FFFFC, ct=c.cpu[0x101C/4]&0x1FFFF8;
+    if(ch!=ct){id[n]=c.id; hd[n]=ch; ++n;}}
+   if(!n){g15M3oVigN[q]=0; IOLockUnlock(g15E4Lock); continue;}
+   if(++g15M3oVigN[q]<2){IOLockUnlock(g15E4Lock); continue;}   // 2 voltas seguidas (~500 ms) parado com pendente
+   g15M3oVigN[q]=0; ++g15M3oVig[1]; g15M3oVig[7]=cls[q];
+   for(uint32_t j=0;j<n;++j) {
+    g15E4Want(0x1002,id[j],0); {const uint32_t a[3] {0x1001,id[j],0}; g15E4Send(a,3);}
+    if(g15M3oWaitG2h(200))++g15M3oVig[3];
+    g15E4Want(0x1002,id[j],1); __atomic_add_fetch(&g15E5PendOn,1,__ATOMIC_RELAXED); {const uint32_t a[3] {0x1001,id[j],1}; g15E4Send(a,3);}
+    if(g15M3oWaitG2h(200))++g15M3oVig[4];
+    g15E4Want(0,0);
+    {const uint32_t a[2] {0x1000,id[j]}; g15E4Fast(a,2);}
+    ++g15M3oVig[2]; g15M3oVig[6]=id[j];
+    if(g15M3oVigKn<16){g15M3oVigKid[g15M3oVigKn]=id[j]; g15M3oVigKhd[g15M3oVigKn]=hd[j]; ++g15M3oVigKn;}
+   }
+   IOLockUnlock(g15E4Lock);
+  }
+  for(auto f:fr)w(f,fb<<16);
+  static uint32_t pub {}; if(++pub%8==0)IORegistryEntry::getRegistryRoot()->setProperty("G15M3Vigia",g15M3oVig,sizeof(g15M3oVig));
+ }
+ uint64_t dl; clock_interval_to_deadline(250,kMillisecondScale,&dl); thread_call_enter_delayed(g15M3oVigCall,dl);
+}
+static void g15M3oVigStart() {
+ if(g15M3oVigCall || !g15M3oOn() || checkKernelArgument("-xeguc-modo3-novigia"))return;
+ g15M3oVigCall=thread_call_allocate(g15M3oVigFire,nullptr);
+ if(g15M3oVigCall){uint64_t dl;clock_interval_to_deadline(250,kMillisecondScale,&dl);thread_call_enter_delayed(g15M3oVigCall,dl);}
 }
 static uint64_t g15EvtTimeoutWrap(void *self,uint64_t idx,uint64_t c,uint64_t d,uint64_t e,uint64_t f) {
  auto m=g15HangMmio;
@@ -4840,6 +4910,8 @@ static uint64_t g15EvtTimeoutWrap(void *self,uint64_t idx,uint64_t c,uint64_t d,
      }
      L+=static_cast<size_t>(snprintf(fq+L,sizeof(fq)-L," | sonda sched %u/%u andou %u | liga %u: md0 %u md1 %u andou %u semresp %x",
       g15M3oPr[1],g15M3oPr[0],g15M3oPr[2],g15M3oPr[3],g15M3oPr[4],g15M3oPr[5],g15M3oPr[6],g15M3oPr[7]));
+     L+=static_cast<size_t>(snprintf(fq+L,sizeof(fq)-L," | vigia %u parados %u chutes %u md %u/%u andou %u ult %x/c%u semack %u",
+      g15M3oVig[0],g15M3oVig[1],g15M3oVig[2],g15M3oVig[3],g15M3oVig[4],g15M3oVig[5],g15M3oVig[6],g15M3oVig[7],g15M3oVig[8]));
      L+=static_cast<size_t>(snprintf(fq+L,sizeof(fq)-L," | kick%u fw%u%s",g15M3oKickN[0],g15M3oKickN[1],g15M3oKickFn&&g15M3oFwFn?"":" SEMSIMBOLO"));
      L+=static_cast<size_t>(snprintf(fq+L,sizeof(fq)-L," | e7 cat%u reset%u(id%x) falha%u rec%u pend%u",g15E7[0],g15E7[5],g15E7[6],g15E7[7],g15E7[10],
       static_cast<uint32_t>(g15E5PendOn)));
