@@ -68,6 +68,35 @@ As chaves de diagnóstico do desenvolvimento (`-wex-g15-guc70-*`) continuam vale
 | `TglSitesMismatch`, `SitesMismatch`, `BlobNotV33` | outra versão do `AppleIntelTGLGraphics` |
 | `Off (-disablegfxfirmware)` | desligado: escalonador do host |
 
+## Escalonador 3 (beta, 0.2.0)
+
+Opcional: o outro escalonador por firmware da Apple, o `IGGuC` (`GraphicsSchedulerSelect = 3`, o que os Macs usam com o firmware GuC deles), rodando sobre o GuC 70. A ordem entre os apps é resolvida no host antes de o trabalho chegar à GPU (uma fila por índice de stamp, como faz o firmware da Apple), então nenhum contexto fica parado no motor esperando semáforo de outro app. O motor fica livre para o resto do sistema.
+
+Resultados no i5-13450HX (UHD 0xA78B), macOS 26.7.3, um boot de 1 h com repouso antes dos testes: três Vision (OCR) ao mesmo tempo mais vídeo 4K no Safari, sem lentidão, sem CAT, sem reset de motor, sem gpuRestart e sem trava (`G15M3Vigia` 0 parados). Com o escalonador 4, um Vision só deixava a máquina toda lenta.
+
+Precisa de:
+
+- WhateverXe de [rodgod-rr/WhateverXe](https://github.com/rodgod-rr/WhateverXe), ramo `modo3-oficial` (pede o escalonador 3 ao driver quando vê `-xeguc-modo3`).
+- Para os CAT do Vision/Metal compute: os patches do WhateverXe Graphics de [rodgod-rr/WhateverXe-Graphics](https://github.com/rodgod-rr/WhateverXe-Graphics), ramo `g15` (prefetch da binding table 0, causa 2 do WhateverXe#239).
+- Boot-args: `-xeguc-modo3 -xeguc-nogucrc` (RC6 pelo framebuffer, como num Mac com o escalonador 3).
+
+| Boot-arg | Efeito |
+|---|---|
+| `-xeguc-modo3` | escalonador 3 (IGGuC) sobre o GuC 70 |
+| `xeguc-modo3-panicn=N` | panic com o estado da fila e dos motores no N-ésimo `eventTimeout` da Apple (padrão 0 = nunca; use 3 para reportar uma trava) |
+| `-xeguc-modo3-nofinwait` | sem a espera de fim do contexto de render anterior antes de um envio (ligada por padrão no escalonador 3, até 2 ms) |
+| `-xeguc-modo3-novigia` | sem a vigia de 250 ms que religa (MODE_SET 0/1) um contexto parado com o motor ocioso e trabalho pendente |
+| `-xeguc-modo3-noslotflush` | leitura do slot de stamp sem `clflush` |
+
+Conferir:
+
+```
+ioreg -l -d1 -w0 | grep -oE '"(G15Sched4|G15M3Vigia)" = [^,}]{0,60}'
+sysctl debug.g15g70fin_info
+```
+
+Pendências conhecidas: depois de um reset de motor do GuC (por exemplo um CAT) os contextos do escalonador 3 ainda não voltam; a vigia e a espera de fim de contexto contornam uma perda de lite restore do GuC 70 cuja causa não se conhece.
+
 ## Compilar
 
 ```

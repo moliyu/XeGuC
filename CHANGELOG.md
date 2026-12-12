@@ -5,6 +5,18 @@ each one is checked byte for byte before it is used.
 
 ## [Unreleased]
 
+## [0.2.0-beta] - 2026-12-12
+
+Branch `modo3-oficial`. Same reference system (macOS 26.7.3 25G342, i5-13450HX, UHD 0xA78B); `XeGuCFirmware.kext` unchanged.
+
+### Added
+- Scheduler 3 (Apple's `IGGuC`) on GuC 70, opt-in with `-xeguc-modo3` (needs WhateverXe `modo3-oficial`): host FIFO per stamp
+  index with no out-of-order exits (256 held contexts), end-of-context wait before render submissions (on by default in
+  scheduler 3, 2 ms), 250 ms watchdog that re-enables a context left stalled on an idle engine, `clflush` before reading the
+  stamp slot. Counters in `G15Guc70M3`, `G15M3Vigia`, `debug.g15g70fin_info`.
+- Panic text for scheduler 3 hangs (`xeguc-modo3-panicn=N`, off by default): held queue with each wait, engine state after
+  forcewake, last CAT errors with the page owner and `0x20E4`.
+
 ## [0.1.1] - 2026-12-09
 
 Reference binaries for macOS 26.7.3 (25G342), tested on an i5-13450HX (UHD 0xA78B). `XeGuCFirmware.kext` is unchanged

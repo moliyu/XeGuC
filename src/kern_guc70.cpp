@@ -4840,11 +4840,11 @@ static uint64_t g15EvtTimeoutWrap(void *self,uint64_t idx,uint64_t c,uint64_t d,
  // Passo 2, etapa 1 (10/12): o envio do IGGuC ainda nao chega ao GuC 70, entao um eventTimeout e o fim esperado do
  // teste. O log do kernel nao guarda as linhas do XeGuC e o IORegistry some no reboot: o panic leva os contadores.
  // v2 panicava no 1o, que vem do proprio IntelAccelerator::startGraphicsEngine (finishAllStamps -> restart_channel,
- // indice 8): agora panica no N-esimo (xeguc-modo3-panicn=N, padrao 3; 0 = nunca) e guarda indice e hora dos 8 primeiros.
+ // indice 8): agora panica no N-esimo (xeguc-modo3-panicn=N; padrao 0 = nunca desde a 0.2.0-beta, os testes usam 3) e guarda indice e hora dos 8 primeiros.
  // Com MMIO o panic sai depois da leitura dos motores (G15GucHang), com os registradores no texto.
  bool m3Panic=false;
  if(g15M3oOn()) {
-  static uint32_t lim=0xFFFFFFFFU; if(lim==0xFFFFFFFFU){lim=3;PE_parse_boot_argn("xeguc-modo3-panicn",&lim,sizeof(lim));}
+  static uint32_t lim=0xFFFFFFFFU; if(lim==0xFFFFFFFFU){lim=0;PE_parse_boot_argn("xeguc-modo3-panicn",&lim,sizeof(lim));}
   const uint32_t k=__atomic_add_fetch(&g15M3oSt[7],1,__ATOMIC_RELAXED);
   if(k<=8)g15M3oEt[k-1]=static_cast<uint32_t>(idx&0xFF)|static_cast<uint32_t>(g15E8Now()/100000000ULL)<<8;
   m3Panic=lim && k>=lim;

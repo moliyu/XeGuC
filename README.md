@@ -57,6 +57,35 @@ None are needed. Switches:
 
 The diagnostic switches of the original development (`-wex-g15-guc70-*`) still work; see `src/kern_guc70.cpp`.
 
+## Scheduler 3 (beta, 0.2.0)
+
+Opt-in: Apple's other firmware scheduler, `IGGuC` (`GraphicsSchedulerSelect = 3`, the one real Macs use with their own GuC firmware), running on GuC 70. Ordering between apps is resolved on the host before the work reaches the GPU (a FIFO per stamp index, as Apple's firmware does), so no context sits on the engine waiting on a semaphore for another app. The engine stays free for the rest of the system.
+
+Results on the i5-13450HX (UHD 0xA78B), macOS 26.7.3, one boot of 1 h with a sleep/wake before the tests: three Vision OCR jobs at the same time plus 4K video in Safari, no slowdown, no CAT error, no engine reset, no GPU restart, no hang (`G15M3Vigia` 0 stalls). With scheduler 4 a single Vision job made the whole desktop slow.
+
+Needs:
+
+- WhateverXe from [rodgod-rr/WhateverXe](https://github.com/rodgod-rr/WhateverXe), branch `modo3-oficial` (it asks the driver for scheduler 3 when it sees `-xeguc-modo3`).
+- For the Vision/Metal compute CAT errors: the WhateverXe Graphics patches from [rodgod-rr/WhateverXe-Graphics](https://github.com/rodgod-rr/WhateverXe-Graphics), branch `g15` (binding-table prefetch 0, WhateverXe#239 cause 2).
+- Boot-args: `-xeguc-modo3 -xeguc-nogucrc` (RC6 by the framebuffer, as on a Mac with scheduler 3).
+
+| Boot-arg | Effect |
+|---|---|
+| `-xeguc-modo3` | scheduler 3 (IGGuC) on GuC 70 |
+| `xeguc-modo3-panicn=N` | panic with the queue and engine state on the N-th Apple `eventTimeout` (default 0 = never; use 3 when reporting a hang) |
+| `-xeguc-modo3-nofinwait` | no wait for the previous render context to close before a submission (on by default in scheduler 3, up to 2 ms) |
+| `-xeguc-modo3-novigia` | no 250 ms watchdog that re-enables a stalled context (MODE_SET 0/1) when its engine is idle with work pending |
+| `-xeguc-modo3-noslotflush` | stamp slot read without `clflush` |
+
+Check:
+
+```
+ioreg -l -d1 -w0 | grep -oE '"(G15Sched4|G15M3Vigia)" = [^,}]{0,60}'
+sysctl debug.g15g70fin_info
+```
+
+Known open items: after a GuC engine reset (for example a CAT error) the scheduler-3 contexts do not come back yet; the watchdog and the end-of-context wait work around a GuC 70 lite-restore loss whose cause is not known.
+
 ## Status values (`XeGuC` property)
 
 | Value | Meaning |
