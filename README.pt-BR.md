@@ -2,62 +2,78 @@
 
 **Firmware GuC 70 da Intel para a iGPU Gen12 Xe-LP no macOS** · [English](README.md)
 
-Num notebook Alder Lake / Raptor Lake, a iGPU roda no macOS pelo [WhateverXe](https://github.com/b00t0x/WhateverXe) e pelo driver `AppleIntelTGLGraphics` da Apple. Esse driver pode deixar o microcontrolador GuC da GPU escalonar o trabalho (o "escalonador 4" da Apple), mas só conhece o firmware GuC 33 com que foi compilado, e nessas GPUs esse caminho não carrega ("GUC Binary Load Failure"). Por isso a configuração comum força o escalonador do host com `-disablegfxfirmware`.
+No Alder Lake / Raptor Lake, a iGPU roda no macOS pelo [WhateverXe](https://github.com/b00t0x/WhateverXe) e pelo driver `AppleIntelTGLGraphics` da Apple. Esse driver pode entregar o escalonamento da GPU ao microcontrolador GuC, mas só conhece o firmware GuC 33 com que foi compilado, que não carrega nessas GPUs. Por isso a configuração comum força o escalonador do host com `-disablegfxfirmware`.
 
-O XeGuC é um plugin do [Lilu](https://github.com/acidanthera/Lilu) que faz o caminho do firmware funcionar com o GuC 70 atual da Intel (o que o Linux usa nessas GPUs): carrega o GuC 70 no lugar do blob da Apple e fala a interface do GuC 70 no lugar da antiga. Isso inclui as estruturas de dados adicionais, os buffers CT, o registro e o envio de contextos, o reset e a recuperação dos motores, e o repouso. Com o GuC 70, o firmware também assume a frequência da GPU (SLPC) e o RC6, como no Linux e no Windows.
+O XeGuC é um plugin do [Lilu](https://github.com/acidanthera/Lilu) que faz o caminho do firmware funcionar com o GuC 70 atual da Intel (o firmware que o Linux usa nessas GPUs). Ele carrega o GuC 70 no lugar do blob da Apple e fala a interface do GuC 70: registro e envio de contextos, buffers CT, reset e recuperação dos motores, repouso. O firmware também assume a frequência da GPU (SLPC) e, opcionalmente, o RC6.
 
-| O quê | Resultado (i5-13450HX, UHD 0xA78B) |
-|---|---|
-| Escalonamento | pelo firmware GuC (escalonador 4 da Apple) em vez do host |
-| Frequência da GPU | SLPC (pelo firmware), 300-1450 MHz |
-| RC6 | pelo firmware (GuC RC6), ~90% em repouso |
-| Power gating de mídia | ligado (`0xA210 = 0x7FFFE`, `0xA0C4 = 0x19`): mídia, sampler de mídia e motores de vídeo; o render não é desligado (com ele, 1 falha do RCS em 30 min). Sem isso a GT ficava em 1200 MHz |
-| Metal, vídeo (Safari 4K, Chrome), repouso | funcionando |
+> **Aviso:** o XeGuC altera o `AppleIntelTGLGraphics` em endereços fixos, cada um conferido byte a byte antes. Foi testado em **uma máquina**: i5-13450HX (UHD 0xA78B), **macOS 26.7.3 (25G342)**, WhateverXe Graphics 0.4.6 (`AppleIntelTGLGraphics` 16.0.32). Se um ponto não bater, o driver fica no modo firmware sem um GuC utilizável e dá panic no boot. Tenha um pendrive de resgate. Para voltar, ponha `-disablegfxfirmware` nos boot-args.
 
-> **Aviso:** o XeGuC altera o `AppleIntelTGLGraphics` **16.0.0** (instalado pelo pacote Graphics 0.4.4 do WhateverXe) em endereços fixos. Foi testado em **uma máquina**: i5-13450HX (UHD Raptor Lake, 0xA78B), **macOS 26.7.3 (25G342)**. Cada ponto é conferido byte a byte antes, mas se não bater o driver fica no modo firmware sem um GuC utilizável, o que dá panic no boot. Tenha um pendrive de resgate. Para voltar, ponha `-disablegfxfirmware` de novo nos boot-args (o XeGuC fica desligado sozinho).
+## Escalonadores
+
+O driver da Apple tem dois escalonadores por firmware. O XeGuC roda os dois sobre o GuC 70.
+
+| | Escalonador 3 (`IGGuC`), **recomendado, beta** | Escalonador 4 (`IGScheduler4`), padrão |
+|---|---|---|
+| Boot-arg | `-xeguc-modo3` | nenhum |
+| Ordem entre os apps | no host, antes de o trabalho chegar à GPU (como faz o firmware da própria Apple) | `MI_SEMAPHORE_WAIT` dentro do trabalho da GPU |
+| Computação pesada (Vision, Metal) | a interface continua fluida; três Vision + vídeo 4K, 0 CAT, 0 travas | um Vision só deixa a máquina toda lenta |
+| Depois de um reset de motor do GuC | os contextos ainda não voltam | se recupera (`gpuRestart`) |
+| Testado | 1 máquina, desde a 0.2.0 | várias máquinas, desde a 0.1.0 |
+
+Comum aos dois: SLPC 300-1450 MHz, power gating de mídia, Metal, vídeo (Safari 4K, Chrome), repouso.
 
 ## Requisitos
 
 - Lilu 1.6.4 ou mais novo.
-- WhateverXe **com suporte ao XeGuC**: ele entra no modo firmware ao ver o XeGuC (propriedade `XeGuC` na raiz do IORegistry). O WhateverXe oficial ainda não faz isso; use o build de [rodgod-rr/WhateverXe](https://github.com/rodgod-rr/WhateverXe) (ramo `g15-guc70`).
-- Pacote Graphics 0.4.4 do WhateverXe (`/Library/Extensions/AppleIntelTGLGraphics.kext` 16.0.0).
+- WhateverXe com suporte ao XeGuC, de [rodgod-rr/WhateverXe](https://github.com/rodgod-rr/WhateverXe), ramo `modo3-oficial` (serve para os dois escalonadores; o `g15-guc70` só para o 4). O WhateverXe oficial ainda não suporta o XeGuC.
+- Pacote WhateverXe Graphics 0.4.4 ou 0.4.6. Para computação Metal (Vision, Texto ao Vivo) no escalonador 3, também a camada G15 de [rodgod-rr/WhateverXe-Graphics](https://github.com/rodgod-rr/WhateverXe-Graphics), ramo `g15` (correção do prefetch da binding table contra os CAT).
 - **Sem** `-disablegfxfirmware` nos boot-args.
 
 ## Instalação
 
-1. Copie `XeGuC.kext` e `XeGuCFirmware.kext` para `EFI/OC/Kexts`.
-2. No `config.plist` → `Kernel` → `Add`, depois do Lilu e do WhateverXe: `XeGuC.kext` e depois `XeGuCFirmware.kext` (o "OC Snapshot" do ProperTree põe os dois).
-3. Tire o `-disablegfxfirmware` dos boot-args e reinicie.
-
-Conferir:
+1. Baixe o zip em [Releases](https://github.com/rodgod-rr/XeGuC/releases) (ou em `dist/`).
+2. Copie `XeGuC.kext` e `XeGuCFirmware.kext` para `EFI/OC/Kexts`.
+3. No `config.plist` → `Kernel` → `Add`, depois do Lilu e do WhateverXe: `XeGuC.kext` e depois `XeGuCFirmware.kext`.
+4. Tire o `-disablegfxfirmware` dos boot-args. Para o escalonador 3, ponha `-xeguc-modo3 -xeguc-nogucrc`.
+5. Reinicie e confira:
 
 ```
-ioreg -l -d1 -w0 -p IOService | grep -o -E '"(XeGuC|G15XeGuCSeen|G15Guc70)" = [^,]{0,50}'
-sysctl debug.g15g70slpc_info debug.g15pg_info
+ioreg -l -d1 -w0 | grep -oE '"(XeGuC|G15Guc70|G15Sched4|G15M3Vigia)" = [^,}]{0,60}'
+sysctl debug.g15g70slpc_info
 ```
 
-Esperado: `"XeGuC" = "Swapped70 70.49.5 (wait 0 ms)"`, `"G15XeGuCSeen" = Yes`, `"G15Guc70" = "External"`, SLPC `RUNNING`.
+Esperado: `"XeGuC" = "Swapped70 70.49.5 (wait 0 ms)"`, `"G15Guc70" = "External"`, SLPC `RUNNING`. No escalonador 3, `G15Sched4` mostra `Requested3` e o segundo valor do `G15M3Vigia` (travas) deve ficar em 0.
 
 ## Boot-args
 
-Nenhum é necessário. Interruptores:
+| Boot-arg | Efeito |
+|---|---|
+| `-xeguc-modo3` | escalonador 3 (`IGGuC`) em vez do 4 |
+| `-xeguc-nogucrc` | RC6 pelo driver (framebuffer) em vez do GuC; recomendado com o escalonador 3, como num Mac |
+| `-xeguc-noslpc` | frequência da GPU pelo driver em vez do GuC |
+| `-xeguc-nopg` | não grava o power gating (`0xA210` fica como o driver deixou) |
+| `-xegucoff` | o XeGuC não inicia; ponha também `-disablegfxfirmware` |
+
+Só no escalonador 3:
 
 | Boot-arg | Efeito |
 |---|---|
-| `-xegucoff` | o XeGuC não inicia; ponha também `-disablegfxfirmware`, senão o driver tenta o GuC 33 da Apple e dá panic |
-| `-xeguc-noslpc` | frequência da GPU pelo driver em vez do GuC |
-| `-xeguc-nogucrc` | RC6 pelo driver em vez do GuC |
-| `-xeguc-nopg` | não grava o power gating (`0xA210` fica como o driver deixou, 0 aqui) |
-| `-xeguc-ccs` | **só para depuração, não use:** mantém o motor de computação (CCS) da Apple ligado. O XeGuC só envia RCS, VCS, VECS e BCS ao GuC; o primeiro trabalho de compute no CCS dá panic ao entrar na sessão ("classe invalida"). Por padrão o CCS fica desligado: no Gen12 (Xe-LP) ele é um segundo contexto do motor de render, e RCS + CCS travam juntos |
-| `-xeguc-finwait` | espera (até 500 µs) o contexto anterior do render fechar antes de um novo envio |
-| `-xegucnochk` | sem o panic com o estado de cada peça quando o modo firmware não armou |
-| `-xeguc-no-fastv8h` | desliga o fastv8h (passagem direta do próprio stamp e despertar pela conclusão da GPU; uma rota do Lilu) |
-| `-xeguc-no-e7htfix` | desliga a correção da recuperação com o contexto parado em `RING_HEAD == RING_TAIL` |
-| `-xeguc-no-c000fix` | o vigia dá panic na primeira leitura do `GUC_STATUS` sem READY, sem a confirmação com forcewake |
+| `xeguc-modo3-panicn=N` | panic com o estado da fila e dos motores no N-ésimo `eventTimeout` da Apple (padrão 0 = nunca; use 3 para reportar uma trava) |
+| `-xeguc-modo3-nofinwait` | sem a espera (até 2 ms) de o contexto de render anterior fechar antes de um envio |
+| `-xeguc-modo3-novigia` | sem a vigia de 250 ms que religa um contexto parado com o motor ocioso |
+| `-xeguc-modo3-noslotflush` | leitura do slot de stamp sem `clflush` |
 
-As chaves de diagnóstico do desenvolvimento (`-wex-g15-guc70-*`) continuam valendo; veja `src/kern_guc70.cpp`.
+Só no escalonador 4:
 
-## Estados (propriedade `XeGuC`)
+| Boot-arg | Efeito |
+|---|---|
+| `-xeguc-finwait` | espera (até 1 ms) o contexto de render anterior fechar antes de um envio |
+| `-xeguc-no-fastv8h` | sem a passagem direta do próprio stamp e o despertar pela conclusão da GPU |
+| `-xeguc-no-e7htfix` | sem a correção da recuperação com o contexto parado em `RING_HEAD == RING_TAIL` |
+
+Diagnóstico: `-xeguc-no-c000fix` (a vigia dá panic na primeira leitura do `GUC_STATUS` sem READY), `-xegucnochk` (sem o panic quando o modo firmware não armou), `-xeguc-ccs` (mantém o motor de computação da Apple; dá panic ao entrar na sessão, só para depuração). As chaves do desenvolvimento (`-wex-g15-guc70-*`) estão em `src/kern_guc70.cpp`.
+
+## Propriedade `XeGuC`
 
 | Valor | Significado |
 |---|---|
@@ -68,47 +84,16 @@ As chaves de diagnóstico do desenvolvimento (`-wex-g15-guc70-*`) continuam vale
 | `TglSitesMismatch`, `SitesMismatch`, `BlobNotV33` | outra versão do `AppleIntelTGLGraphics` |
 | `Off (-disablegfxfirmware)` | desligado: escalonador do host |
 
-## Escalonador 3 (beta, 0.2.0)
-
-Opcional: o outro escalonador por firmware da Apple, o `IGGuC` (`GraphicsSchedulerSelect = 3`, o que os Macs usam com o firmware GuC deles), rodando sobre o GuC 70. A ordem entre os apps é resolvida no host antes de o trabalho chegar à GPU (uma fila por índice de stamp, como faz o firmware da Apple), então nenhum contexto fica parado no motor esperando semáforo de outro app. O motor fica livre para o resto do sistema.
-
-Resultados no i5-13450HX (UHD 0xA78B), macOS 26.7.3, um boot de 1 h com repouso antes dos testes: três Vision (OCR) ao mesmo tempo mais vídeo 4K no Safari, sem lentidão, sem CAT, sem reset de motor, sem gpuRestart e sem trava (`G15M3Vigia` 0 parados). Com o escalonador 4, um Vision só deixava a máquina toda lenta.
-
-Precisa de:
-
-- WhateverXe de [rodgod-rr/WhateverXe](https://github.com/rodgod-rr/WhateverXe), ramo `modo3-oficial` (pede o escalonador 3 ao driver quando vê `-xeguc-modo3`).
-- Para os CAT do Vision/Metal compute: os patches do WhateverXe Graphics de [rodgod-rr/WhateverXe-Graphics](https://github.com/rodgod-rr/WhateverXe-Graphics), ramo `g15` (prefetch da binding table 0, causa 2 do WhateverXe#239).
-- Boot-args: `-xeguc-modo3 -xeguc-nogucrc` (RC6 pelo framebuffer, como num Mac com o escalonador 3).
-
-| Boot-arg | Efeito |
-|---|---|
-| `-xeguc-modo3` | escalonador 3 (IGGuC) sobre o GuC 70 |
-| `xeguc-modo3-panicn=N` | panic com o estado da fila e dos motores no N-ésimo `eventTimeout` da Apple (padrão 0 = nunca; use 3 para reportar uma trava) |
-| `-xeguc-modo3-nofinwait` | sem a espera de fim do contexto de render anterior antes de um envio (ligada por padrão no escalonador 3, até 2 ms) |
-| `-xeguc-modo3-novigia` | sem a vigia de 250 ms que religa (MODE_SET 0/1) um contexto parado com o motor ocioso e trabalho pendente |
-| `-xeguc-modo3-noslotflush` | leitura do slot de stamp sem `clflush` |
-
-Conferir:
-
-```
-ioreg -l -d1 -w0 | grep -oE '"(G15Sched4|G15M3Vigia)" = [^,}]{0,60}'
-sysctl debug.g15g70fin_info
-```
-
-Pendências conhecidas: depois de um reset de motor do GuC (por exemplo um CAT) os contextos do escalonador 3 ainda não voltam; a vigia e a espera de fim de contexto contornam uma perda de lite restore do GuC 70 cuja causa não se conhece.
-
 ## Compilar
 
 ```
-DEPS=/caminho/para/deps bash build.sh
+DEPS=/caminho/das/deps bash build.sh
 ```
 
-`DEPS` tem o [MacKernelSDK](https://github.com/acidanthera/MacKernelSDK) e um `Lilu.kext` compilado. A saída vai para `build/`.
+`DEPS` tem o [MacKernelSDK](https://github.com/acidanthera/MacKernelSDK) e um build do `Lilu.kext`. Saída em `build/`. Mudanças por versão: [CHANGELOG.md](CHANGELOG.md).
 
-## Firmware
+## Firmware e licença
 
-`firmware/tgl_guc_70.bin` é o arquivo da Intel do [linux-firmware](https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git) (`i915/tgl_guc_70.bin`), redistribuído sem modificação sob o [LICENSE.i915](firmware/LICENSE.i915); veja o [WHENCE](firmware/WHENCE). O XeGuC em si não contém firmware.
+`firmware/tgl_guc_70.bin` é o arquivo da Intel do [linux-firmware](https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git) (`i915/tgl_guc_70.bin`), redistribuído sem modificação sob a [LICENSE.i915](firmware/LICENSE.i915); veja [WHENCE](firmware/WHENCE).
 
-## Licença
-
-XeGuC: MIT (veja [LICENSE](LICENSE)). A interface do GuC segue os drivers i915/xe do Linux (MIT). O firmware é da Intel ([LICENSE.i915](firmware/LICENSE.i915)).
+XeGuC: MIT ([LICENSE](LICENSE)). A interface do GuC segue os drivers i915/xe do Linux (MIT).

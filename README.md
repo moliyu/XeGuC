@@ -2,91 +2,78 @@
 
 **Intel GuC firmware 70 for the Gen12 Xe-LP iGPU on macOS** · [Português](README.pt-BR.md)
 
-On an Alder Lake / Raptor Lake laptop, the iGPU runs on macOS through [WhateverXe](https://github.com/b00t0x/WhateverXe) and Apple's `AppleIntelTGLGraphics` driver. That driver can let the GPU's GuC microcontroller schedule the work (Apple's "scheduler 4"), but it only knows the GuC 33 firmware it was built with, and on these GPUs that path fails to load ("GUC Binary Load Failure"). So the usual setup forces the host scheduler with `-disablegfxfirmware`.
+On Alder Lake / Raptor Lake, the iGPU runs on macOS through [WhateverXe](https://github.com/b00t0x/WhateverXe) and Apple's `AppleIntelTGLGraphics` driver. That driver can hand GPU scheduling to the GuC microcontroller, but it only knows the GuC 33 firmware it was built with, which fails to load on these GPUs. So the usual setup forces the host scheduler with `-disablegfxfirmware`.
 
-XeGuC is a [Lilu](https://github.com/acidanthera/Lilu) plugin that makes the firmware path work with Intel's current GuC 70 firmware (the one Linux uses on these GPUs): it loads GuC 70 in place of Apple's blob and speaks the GuC 70 interface in place of the old one. That covers the additional data structures, the CT buffers, context registration and submission, engine reset and recovery, sleep and wake. With GuC 70 the firmware also takes over GPU frequency (SLPC) and RC6, as on Linux and Windows.
+XeGuC is a [Lilu](https://github.com/acidanthera/Lilu) plugin that makes the firmware path work with Intel's current GuC 70 (the firmware Linux uses on these GPUs). It loads GuC 70 in place of Apple's blob and speaks the GuC 70 interface: context registration and submission, CT buffers, engine reset and recovery, sleep and wake. The firmware also takes over GPU frequency (SLPC) and, optionally, RC6.
 
-| What | Result (i5-13450HX, UHD 0xA78B) |
-|---|---|
-| Scheduling | GuC firmware (Apple's scheduler 4) instead of the host scheduler |
-| GPU frequency | SLPC (by the firmware), 300-1450 MHz |
-| RC6 | by the firmware (GuC RC6), ~90% at idle |
-| Media power gating | on (`0xA210 = 0x7FFFE`, `0xA0C4 = 0x19`): media, media sampler and video boxes; render is not gated (with it, one RCS engine failure in 30 min). Without it the GT stayed at 1200 MHz |
-| Metal, video (Safari 4K, Chrome), sleep/wake | working |
+> **Warning:** XeGuC patches `AppleIntelTGLGraphics` at fixed offsets, each checked byte for byte first. It was tested on **one machine**: i5-13450HX (UHD 0xA78B), **macOS 26.7.3 (25G342)**, WhateverXe Graphics 0.4.6 (`AppleIntelTGLGraphics` 16.0.32). If a site does not match, the driver is left in firmware mode without a usable GuC and panics at boot. Keep a rescue USB at hand. To go back, add `-disablegfxfirmware` to the boot-args.
 
-> **Warning:** XeGuC patches `AppleIntelTGLGraphics` **16.0.0** (installed by the WhateverXe Graphics package 0.4.4) at fixed offsets. It was tested on **one machine**: i5-13450HX (Raptor Lake UHD, device 0xA78B), **macOS 26.7.3 (25G342)**. Every patch site is checked byte for byte first, but a mismatch still leaves the driver in firmware mode without a usable GuC, which panics at boot. Keep a rescue USB at hand. To go back, add `-disablegfxfirmware` to the boot-args (XeGuC then stays off by itself).
+## Schedulers
+
+Apple's driver has two firmware schedulers. XeGuC runs both on GuC 70.
+
+| | Scheduler 3 (`IGGuC`), **recommended, beta** | Scheduler 4 (`IGScheduler4`), default |
+|---|---|---|
+| Boot-arg | `-xeguc-modo3` | none |
+| Ordering between apps | on the host, before the work reaches the GPU (as Apple's own firmware does) | `MI_SEMAPHORE_WAIT` inside the GPU work |
+| Heavy compute (Vision, Metal) | desktop stays fluid; three Vision jobs + 4K video, 0 CAT, 0 stalls | one Vision job slows the whole desktop |
+| After a GuC engine reset | contexts do not come back yet | recovers (`gpuRestart`) |
+| Tested | 1 machine, since 0.2.0 | several machines, since 0.1.0 |
+
+Common to both: SLPC 300-1450 MHz, media power gating, Metal, video (Safari 4K, Chrome), sleep and wake.
 
 ## Requirements
 
 - Lilu 1.6.4 or newer.
-- WhateverXe **with XeGuC support**: it enters firmware mode when it sees XeGuC (`XeGuC` property at the IORegistry root). The official WhateverXe does not do this yet; use the build from [rodgod-rr/WhateverXe](https://github.com/rodgod-rr/WhateverXe) (branch `g15-guc70`).
-- WhateverXe Graphics package 0.4.4 (`/Library/Extensions/AppleIntelTGLGraphics.kext` 16.0.0).
+- WhateverXe with XeGuC support, from [rodgod-rr/WhateverXe](https://github.com/rodgod-rr/WhateverXe), branch `modo3-oficial` (works for both schedulers; `g15-guc70` covers scheduler 4 only). The official WhateverXe does not support XeGuC yet.
+- WhateverXe Graphics package 0.4.4 or 0.4.6. For Metal compute (Vision, Live Text) on scheduler 3, also the G15 layer from [rodgod-rr/WhateverXe-Graphics](https://github.com/rodgod-rr/WhateverXe-Graphics), branch `g15` (binding-table prefetch fix against CAT errors).
 - `-disablegfxfirmware` **removed** from the boot-args.
 
 ## Install
 
-1. Copy `XeGuC.kext` and `XeGuCFirmware.kext` to `EFI/OC/Kexts`.
-2. In `config.plist` → `Kernel` → `Add`, after Lilu and WhateverXe: `XeGuC.kext`, then `XeGuCFirmware.kext` (ProperTree's "OC Snapshot" adds them).
-3. Remove `-disablegfxfirmware` from the boot-args and reboot.
-
-Check:
+1. Download the zip from [Releases](https://github.com/rodgod-rr/XeGuC/releases) (or `dist/`).
+2. Copy `XeGuC.kext` and `XeGuCFirmware.kext` to `EFI/OC/Kexts`.
+3. In `config.plist` → `Kernel` → `Add`, after Lilu and WhateverXe: `XeGuC.kext`, then `XeGuCFirmware.kext`.
+4. Remove `-disablegfxfirmware` from the boot-args. For scheduler 3, add `-xeguc-modo3 -xeguc-nogucrc`.
+5. Reboot and check:
 
 ```
-ioreg -l -d1 -w0 -p IOService | grep -o -E '"(XeGuC|G15XeGuCSeen|G15Guc70)" = [^,]{0,50}'
-sysctl debug.g15g70slpc_info debug.g15pg_info
+ioreg -l -d1 -w0 | grep -oE '"(XeGuC|G15Guc70|G15Sched4|G15M3Vigia)" = [^,}]{0,60}'
+sysctl debug.g15g70slpc_info
 ```
 
-Expected: `"XeGuC" = "Swapped70 70.49.5 (wait 0 ms)"`, `"G15XeGuCSeen" = Yes`, `"G15Guc70" = "External"`, SLPC `RUNNING`.
+Expected: `"XeGuC" = "Swapped70 70.49.5 (wait 0 ms)"`, `"G15Guc70" = "External"`, SLPC `RUNNING`. On scheduler 3, `G15Sched4` says `Requested3` and `G15M3Vigia` should keep its second value (stalls) at 0.
 
 ## Boot-args
 
-None are needed. Switches:
-
 | Boot-arg | Effect |
 |---|---|
-| `-xegucoff` | XeGuC does not start; also add `-disablegfxfirmware`, or the driver tries Apple's GuC 33 and panics |
+| `-xeguc-modo3` | scheduler 3 (`IGGuC`) instead of 4 |
+| `-xeguc-nogucrc` | RC6 by the driver (framebuffer) instead of the GuC; recommended with scheduler 3, as on a Mac |
 | `-xeguc-noslpc` | GPU frequency by the driver instead of the GuC |
-| `-xeguc-nogucrc` | RC6 by the driver instead of the GuC |
-| `-xeguc-nopg` | no power gating write (`0xA210` stays as the driver left it, 0 here) |
-| `-xeguc-ccs` | **debug only, do not use:** keeps Apple's compute engine (CCS) on. XeGuC submits only RCS, VCS, VECS and BCS to the GuC; the first compute job on the CCS panics at login ("classe invalida"). By default the CCS is off: on Gen12 (Xe-LP) it is a second context of the render engine, and RCS + CCS hang together |
-| `-xeguc-finwait` | wait (up to 500 µs) for the previous render context to close before a new submission |
-| `-xegucnochk` | no panic with the state of each part when firmware mode did not arm |
-| `-xeguc-no-fastv8h` | turns off fastv8h (own-stamp pass-through and wake on GPU completion; one Lilu route) |
-| `-xeguc-no-e7htfix` | turns off the recovery fix for a context hung at `RING_HEAD == RING_TAIL` |
-| `-xeguc-no-c000fix` | the watchdog panics on the first non-READY `GUC_STATUS` read, without the forcewake confirmation |
+| `-xeguc-nopg` | no power gating write (`0xA210` stays as the driver left it) |
+| `-xegucoff` | XeGuC does not start; also add `-disablegfxfirmware` |
 
-The diagnostic switches of the original development (`-wex-g15-guc70-*`) still work; see `src/kern_guc70.cpp`.
-
-## Scheduler 3 (beta, 0.2.0)
-
-Opt-in: Apple's other firmware scheduler, `IGGuC` (`GraphicsSchedulerSelect = 3`, the one real Macs use with their own GuC firmware), running on GuC 70. Ordering between apps is resolved on the host before the work reaches the GPU (a FIFO per stamp index, as Apple's firmware does), so no context sits on the engine waiting on a semaphore for another app. The engine stays free for the rest of the system.
-
-Results on the i5-13450HX (UHD 0xA78B), macOS 26.7.3, one boot of 1 h with a sleep/wake before the tests: three Vision OCR jobs at the same time plus 4K video in Safari, no slowdown, no CAT error, no engine reset, no GPU restart, no hang (`G15M3Vigia` 0 stalls). With scheduler 4 a single Vision job made the whole desktop slow.
-
-Needs:
-
-- WhateverXe from [rodgod-rr/WhateverXe](https://github.com/rodgod-rr/WhateverXe), branch `modo3-oficial` (it asks the driver for scheduler 3 when it sees `-xeguc-modo3`).
-- For the Vision/Metal compute CAT errors: the WhateverXe Graphics patches from [rodgod-rr/WhateverXe-Graphics](https://github.com/rodgod-rr/WhateverXe-Graphics), branch `g15` (binding-table prefetch 0, WhateverXe#239 cause 2).
-- Boot-args: `-xeguc-modo3 -xeguc-nogucrc` (RC6 by the framebuffer, as on a Mac with scheduler 3).
+Scheduler 3 only:
 
 | Boot-arg | Effect |
 |---|---|
-| `-xeguc-modo3` | scheduler 3 (IGGuC) on GuC 70 |
-| `xeguc-modo3-panicn=N` | panic with the queue and engine state on the N-th Apple `eventTimeout` (default 0 = never; use 3 when reporting a hang) |
-| `-xeguc-modo3-nofinwait` | no wait for the previous render context to close before a submission (on by default in scheduler 3, up to 2 ms) |
-| `-xeguc-modo3-novigia` | no 250 ms watchdog that re-enables a stalled context (MODE_SET 0/1) when its engine is idle with work pending |
+| `xeguc-modo3-panicn=N` | panic with the queue and engine state on the N-th Apple `eventTimeout` (default 0 = never; use 3 to report a hang) |
+| `-xeguc-modo3-nofinwait` | no wait (up to 2 ms) for the previous render context to close before a submission |
+| `-xeguc-modo3-novigia` | no 250 ms watchdog that re-enables a context stalled on an idle engine |
 | `-xeguc-modo3-noslotflush` | stamp slot read without `clflush` |
 
-Check:
+Scheduler 4 only:
 
-```
-ioreg -l -d1 -w0 | grep -oE '"(G15Sched4|G15M3Vigia)" = [^,}]{0,60}'
-sysctl debug.g15g70fin_info
-```
+| Boot-arg | Effect |
+|---|---|
+| `-xeguc-finwait` | wait (up to 1 ms) for the previous render context to close before a submission |
+| `-xeguc-no-fastv8h` | no own-stamp pass-through and wake on GPU completion |
+| `-xeguc-no-e7htfix` | no recovery fix for a context hung at `RING_HEAD == RING_TAIL` |
 
-Known open items: after a GuC engine reset (for example a CAT error) the scheduler-3 contexts do not come back yet; the watchdog and the end-of-context wait work around a GuC 70 lite-restore loss whose cause is not known.
+Diagnostics: `-xeguc-no-c000fix` (watchdog panics on the first non-READY `GUC_STATUS` read), `-xegucnochk` (no panic when firmware mode did not arm), `-xeguc-ccs` (keeps Apple's compute engine on; panics at login, debug only). The development switches (`-wex-g15-guc70-*`) are listed in `src/kern_guc70.cpp`.
 
-## Status values (`XeGuC` property)
+## `XeGuC` property
 
 | Value | Meaning |
 |---|---|
@@ -103,12 +90,10 @@ Known open items: after a GuC engine reset (for example a CAT error) the schedul
 DEPS=/path/to/deps bash build.sh
 ```
 
-`DEPS` holds [MacKernelSDK](https://github.com/acidanthera/MacKernelSDK) and a `Lilu.kext` build. The output goes to `build/`.
+`DEPS` holds [MacKernelSDK](https://github.com/acidanthera/MacKernelSDK) and a `Lilu.kext` build. Output in `build/`. Changes per version: [CHANGELOG.md](CHANGELOG.md).
 
-## Firmware
+## Firmware and license
 
-`firmware/tgl_guc_70.bin` is Intel's file from [linux-firmware](https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git) (`i915/tgl_guc_70.bin`), redistributed unmodified under [LICENSE.i915](firmware/LICENSE.i915); see [WHENCE](firmware/WHENCE). XeGuC itself contains no firmware.
+`firmware/tgl_guc_70.bin` is Intel's file from [linux-firmware](https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git) (`i915/tgl_guc_70.bin`), redistributed unmodified under [LICENSE.i915](firmware/LICENSE.i915); see [WHENCE](firmware/WHENCE).
 
-## License
-
-XeGuC: MIT (see [LICENSE](LICENSE)). The GuC interface follows the Linux i915/xe drivers (MIT). The firmware is Intel's ([LICENSE.i915](firmware/LICENSE.i915)).
+XeGuC: MIT ([LICENSE](LICENSE)). The GuC interface follows the Linux i915/xe drivers (MIT).
