@@ -363,6 +363,18 @@ static bool g15M3On() {static int v=-1;if(v<0)v=(checkKernelArgument("-xeguc-fif
 static bool g15M3Try(struct G15E4Ctx *e,uint32_t from,uint32_t tail);
 static void g15M3Pump();
 static void g15M3FlyClear();
+// v8 (12/12): o IGGuC da Apple chama IntelAccelerator::dpsmKickTimer em todo envio (ringDoorbell, sendHostToGucMessage) e
+// toma SafeForceWake(true,4) em volta da escrita do 0x1901F0 (interrupcao host->GuC). O nosso envio (g15E4Run ->
+// g15Ct70Put) nao fazia nenhum dos dois: com o RC6 a GT podia dormir com trabalho entregue (3 panics da v6: contextos
+// parados no inicio do trecho, motores ociosos). -xeguc-modo3-nokick desliga.
+static void (*g15M3oKickFn)(void *) {}; static void (*g15M3oFwFn)(void *,bool,uint32_t) {}; static void *g15M3oAccel {};
+static uint32_t g15M3oKickN[2] {};
+static bool g15M3oKickOn() {static int v=-1; if(v<0)v=checkKernelArgument("-xeguc-modo3-nokick")?0:1; return v==1;}
+static inline void g15M3oWake(bool on) {
+ auto a=g15M3oAccel; if(!a || !g15M3oKickOn())return;
+ if(on){if(g15M3oKickFn){g15M3oKickFn(a);++g15M3oKickN[0];} if(g15M3oFwFn){g15M3oFwFn(a,true,4);++g15M3oKickN[1];}}
+ else if(g15M3oFwFn)g15M3oFwFn(a,false,4);
+}
 static void g15M3FlyDrop(const struct G15E4Ctx *e);
 static void g15M3Shot();
 // v2: fotos da fila (4 ultimas), tiradas no soltar-todos antes de zerar: G15Guc70M3Snap (g15M3SnW dw cada; formato no g15M3Shot)
@@ -965,7 +977,9 @@ static bool g15M3oPush(void *igguc,uint8_t *ctx,uint32_t tail,uint32_t,bool,bool
  const uint32_t r9=q?*reinterpret_cast<uint32_t *>(q+0x44):0;
  __atomic_add_fetch(&g15M3oSt[8],1,__ATOMIC_RELAXED);
  g15M3oSt[10]=(idx&0xFF)|(cs&0xFF)<<8|(uk&0xFFFF)<<16;
+ g15M3oAccel=accel; g15M3oWake(true);   // v8: como o ringDoorbell/sendHostToGucMessage da Apple
  g15E4Submit(hw,uk,reinterpret_cast<const uint32_t *>(ctx+0x89),cs,idx,r9,tail);
+ g15M3oWake(false);
  return true;
 }
 static void g15E4FreeHw(void *guc,const uint8_t *hc);
@@ -3606,7 +3620,7 @@ static void g15V8hGo(G15E4Ctx *e,uint32_t t,uint64_t held) {
  auto lrc=e->cpu; lrc[0x101C/4]=t; g15Clf(lrc+0x101C/4); __asm__ volatile("mfence":::"memory");
  if(g15SLOn())g15SLAdd(21,0xFF,e->cls,t,e->id,e->pid,static_cast<uint32_t>(held/1000000ULL));
  g15Trace(3,e->id|(static_cast<uint32_t>(e->cls)<<20),t,0);   // v8h38
- if(!g15E7Dead && g15E7Alive(e)){g15FinWait(e); g15E4Run(e,t);}   // v8h37c: a soltura tambem espera o fechamento
+ if(!g15E7Dead && g15E7Alive(e)){g15FinWait(e); if(g15M3oOn())g15M3oWake(true); g15E4Run(e,t); if(g15M3oOn())g15M3oWake(false);}   // v8: modo 3 acorda como a Apple   // v8h37c: a soltura tambem espera o fechamento
 }
 static void g15V8hReleaseAll() {   // sob g15E4Lock
  if(g15M3On()){g15M3Shot(); g15M3FlyClear();}   // modo 3: foto da fila (v2) e recuperacao/recarga zera os em voo
@@ -4782,6 +4796,7 @@ static uint64_t g15EvtTimeoutWrap(void *self,uint64_t idx,uint64_t c,uint64_t d,
         if(rg && sz)wd=rg[((hh&(sz-1))/4)&(sz/4-1)];break;}}
       L+=static_cast<size_t>(snprintf(fq+L,sizeof(fq)-L," %u:rs%x ctl%x h%x t%x es%x id%x/%u/st%u dw%08x",q,rs,ctl,hh,tt,es,who,wpid,wst,wd));
      }
+     L+=static_cast<size_t>(snprintf(fq+L,sizeof(fq)-L," | kick%u fw%u%s",g15M3oKickN[0],g15M3oKickN[1],g15M3oKickFn&&g15M3oFwFn?"":" SEMSIMBOLO"));
      L+=static_cast<size_t>(snprintf(fq+L,sizeof(fq)-L," | e7 cat%u reset%u(id%x) falha%u rec%u pend%u",g15E7[0],g15E7[5],g15E7[6],g15E7[7],g15E7[10],
       static_cast<uint32_t>(g15E5PendOn)));
     }
@@ -5014,6 +5029,10 @@ __attribute__((noinline)) static void g15Sched4Diag(KernelPatcher &patcher,size_
  {uint64_t tb=static_cast<uint64_t>(address); IORegistryEntry::getRegistryRoot()->setProperty("G15TglBase",&tb,sizeof(tb));}
  if(g15M3oOn()) {   // passo 2, etapa 1: IGGuC (escalonador 3) sobre o GuC 70
   g15M3oWith=reinterpret_cast<void *(*)(void *)>(patcher.solveSymbol<mach_vm_address_t>(index,"__ZN13IGHardwareGuC11withOptionsEP16IntelAccelerator",address,size));
+  patcher.clearError();
+  g15M3oKickFn=reinterpret_cast<void (*)(void *)>(patcher.solveSymbol<mach_vm_address_t>(index,"__ZN16IntelAccelerator13dpsmKickTimerEv",address,size));
+  patcher.clearError();
+  g15M3oFwFn=reinterpret_cast<void (*)(void *,bool,uint32_t)>(patcher.solveSymbol<mach_vm_address_t>(index,"__ZN16IntelAccelerator13SafeForceWakeEbj",address,size));
   patcher.clearError();
   KernelPatcher::RouteRequest rq[] {{"__ZN5IGGuC12loadFirmwareEv",g15M3oLoadFw},
    {"__ZN5IGGuC20sendHostToGucMessageEPK18IGHostToGucMessagejU13block_pointerFvvE",g15M3oSend},
