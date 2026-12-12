@@ -638,6 +638,8 @@ static bool g15M3oSend(void *igguc,const void *msg,uint32_t flags,void *blk) {
 static uint32_t g15E8CatLog[8*20+4] {};
 static uint32_t g15E8CatPp[8*16] {};   // 10/12: ver g15RelLog
 static uint32_t g15E8CatUn[8*16] {};   // 10/12 v5: ver g15UnLog
+static uint32_t g15E8CatFirst[20+16+16] {};   // v11: 1o CAT do boot (registro, caminhada, unmap), ja resolvido
+static uint32_t g15M3oVigLastMs {};           // v11: ms da ultima acao da vigia do modo 3
 static uint32_t g15RelLog[2048*8] {}; static volatile uint32_t g15RelN {}; static uint32_t g15RelSt[4] {};
 static volatile uint32_t g15E8CatN {}, g15E8CatDone {};
 // 8b captura (02/12): estado do motor salvo pelo PROPRIO GuC antes do reset (i915 intel_guc_capture). As listas de
@@ -699,7 +701,8 @@ static void g15Ct70OnEvent(const uint32_t *msg) {
    const uint32_t f=g15E7[2], b=cb[(f>>12)&3];
    c[0]=msg[1]; c[1]=f; c[2]=g15E7[3]; c[3]=g15E7[4]; c[4]=r(b+0x74); c[5]=r(b+0x5C); c[6]=r(b+0x140); c[7]=r(b+0x168);
    c[8]=r(b+0x68); c[9]=r(b+0x6C); c[10]=static_cast<uint32_t>(g15E8Now()/1000000ULL); c[11]=c[12]=c[13]=c[14]=0; c[15]=0xFE;
-   c[16]=c[17]=c[19]=0; c[18]=r(b+0x38);
+   c[16]=c[17]=0; c[18]=r(b+0x38);
+   {const uint32_t nowMs=c[10], dv=nowMs-g15M3oVigLastMs; c[19]=(r(0x20E4)&0xFFFF)|((g15M3oVigLastMs?(dv<0xFFFF?dv:0xFFFF):0xFFFF)<<16);}
    g15E8CatLog[8*20]=ck+1;
    if(f&1)*reinterpret_cast<volatile uint32_t *>(m+0xCEC4)=f&~1U;
   }
@@ -4627,6 +4630,7 @@ static void g15E8CatResolve() {
    c[14]|=(nb<0xFFFF?nb:0xFFFF)<<16;
   }
   c[15]=cls; if(cls==1 || cls==2)++g15E8[46];
+  if(k==0){memcpy(g15E8CatFirst,c,20*4); memcpy(g15E8CatFirst+20,&g15E8CatPp[0],16*4); memcpy(g15E8CatFirst+36,&g15E8CatUn[0],16*4);}
  }
  g15E8CatDone=n;
 }
@@ -4806,7 +4810,7 @@ static void g15M3oVigFire(thread_call_param_t,thread_call_param_t) {
     if(g15M3oWaitG2h(200))++g15M3oVig[4];
     g15E4Want(0,0);
     {const uint32_t a[2] {0x1000,id[j]}; g15E4Fast(a,2);}
-    ++g15M3oVig[2]; g15M3oVig[6]=id[j];
+    ++g15M3oVig[2]; g15M3oVig[6]=id[j]; g15M3oVigLastMs=static_cast<uint32_t>(g15E8Now()/1000000ULL);
     if(g15M3oVigKn<16){g15M3oVigKid[g15M3oVigKn]=id[j]; g15M3oVigKhd[g15M3oVigKn]=hd[j]; ++g15M3oVigKn;}
    }
    IOLockUnlock(g15E4Lock);
@@ -4870,7 +4874,7 @@ static uint64_t g15EvtTimeoutWrap(void *self,uint64_t idx,uint64_t c,uint64_t d,
   if(m3Panic) {   // modo 3 oficial (10/12 v2 da etapa 2): contadores + motores no N-esimo eventTimeout
    // v4: foto da fila (g15M3Shot) no texto: em voo = idx:valor esperado/slot agora/idade ms/pid; retidos =
    // idx:pid/trechos/idade ms/indices de outras esperas ainda nao cumpridas (mascara 0-31 | 32-63)
-   static char fq[2000]; fq[0]=0;
+   static char fq[3200]; fq[0]=0;
    if(g15M3On()) {
     g15M3Shot();
     const uint32_t *o=g15M3Snap[(__atomic_load_n(&g15M3SnN,__ATOMIC_RELAXED)-1)&3];
@@ -4880,6 +4884,22 @@ static uint64_t g15EvtTimeoutWrap(void *self,uint64_t idx,uint64_t c,uint64_t d,
     L+=static_cast<size_t>(snprintf(fq+L,sizeof(fq)-L," | retidos %u:",o[3]));
     for(uint32_t q=0;q<o[3] && q<12 && L<sizeof(fq)-50;++q){const uint32_t *w=o+4+16*8+q*8;
      L+=static_cast<size_t>(snprintf(fq+L,sizeof(fq)-L," %x:%u/%u/%u/%x|%x",w[0],w[2],w[3],w[5],w[6],w[7]));}
+    // v11 (12/12 18:09, maximizar/restaurar janela: fila parada com tudo ocioso, 0x20 esperando 0x13 e 0x13 esperando
+    // 0x20): por retido, o 1o trecho: esperas idx=pedido/atual, escrita no proprio indice (valor/atual), e o mesmo
+    // para o ultimo trecho
+    L+=static_cast<size_t>(snprintf(fq+L,sizeof(fq)-L," | esperas:"));
+    for(uint32_t i=0;i<g15V8HN && i<8 && L<sizeof(fq)-160;++i) {
+     auto &h=g15V8H[i]; auto e=g15E4Find(h.hc); if(!e || h.waitIdx>=64)continue;
+     L+=static_cast<size_t>(snprintf(fq+L,sizeof(fq)-L," %x/c%x/%x:",h.waitIdx,e->id,e->cls));
+     for(uint32_t sg=0;sg<2;++sg) {
+      const uint32_t j=sg?h.n-1:0; if(sg && h.n<2)break;
+      const uint32_t fr=h.seg[j], to=(j+1<h.n)?h.seg[j+1]:h.tail;
+      const auto sc=g15M3Scan(e,fr,to,h.waitIdx); uint32_t cv=0; g15M3Slot(h.waitIdx,cv);
+      L+=static_cast<size_t>(snprintf(fq+L,sizeof(fq)-L,"%s%s%x>%x",sg?" ult":"",sc.parseOk?"":"!",sc.hasOwnWrite?sc.ownWriteVal:0xFFFFFFFFU,cv));
+      for(uint32_t k=0;k<sc.nWait && k<3;++k){uint32_t v=0; g15M3Slot(sc.wait[k].idx,v);
+       L+=static_cast<size_t>(snprintf(fq+L,sizeof(fq)-L," %x=%x/%x",sc.wait[k].idx,sc.wait[k].val,v));}
+     }
+    }
     // v6: em voo nao concluidos -> onde o anel da LRC parou (head/tail salvos e 4 dwords no head: se for
     // MI_SEMAPHORE_WAIT 0x0e00900x, vem valor e endereco da espera)
     L+=static_cast<size_t>(snprintf(fq+L,sizeof(fq)-L," | aneis:"));
@@ -4915,6 +4935,20 @@ static uint64_t g15EvtTimeoutWrap(void *self,uint64_t idx,uint64_t c,uint64_t d,
      L+=static_cast<size_t>(snprintf(fq+L,sizeof(fq)-L," | kick%u fw%u%s",g15M3oKickN[0],g15M3oKickN[1],g15M3oKickFn&&g15M3oFwFn?"":" SEMSIMBOLO"));
      L+=static_cast<size_t>(snprintf(fq+L,sizeof(fq)-L," | e7 cat%u reset%u(id%x) falha%u rec%u pend%u",g15E7[0],g15E7[5],g15E7[6],g15E7[7],g15E7[10],
       static_cast<uint32_t>(g15E5PendOn)));
+     // v11: os CAT (o IORegistry some no reboot). 1o CAT do boot e os 3 mais novos: id GuC, falha (0xCEC4: b2:1 nivel,
+     // b10:3 fonte, b14:12 classe), VA, IPEHR, ACTHD, BBADDR, pid, onde cai (1 batch 2 BBADDR 3 anel 0 nada FF sumido),
+     // caminhada no PPGTT agora (estado/PTE baixa), unmap mais novo da VA (idade ms/pid/retorno), 0x20E4 | ms desde a
+     // ultima acao da vigia << 16, ms do boot
+     if(g15E8CatN) {
+      if(g15E8CatN!=g15E8CatDone)g15E8CatResolve();
+      auto one=[&](const uint32_t *c,const uint32_t *x,const uint32_t *u){
+       L+=static_cast<size_t>(snprintf(fq+L,sizeof(fq)-L," [c%x f%x va%x%08x000 ip%08x ac%x bb%x pid%u o%x pp%x/%x un%u/%u/%x cs%x t%u]",
+        c[0],c[1],c[3]&0xF,c[2],c[8],c[4],c[6],c[11],c[15],x[0],x[1],u[7],u[1],u[8],c[19],c[10]));};
+      L+=static_cast<size_t>(snprintf(fq+L,sizeof(fq)-L," | cats %u:",g15E8CatN));
+      if(L<sizeof(fq)-150)one(g15E8CatFirst,g15E8CatFirst+20,g15E8CatFirst+36);
+      for(uint32_t q=0;q<3 && q<g15E8CatN && L<sizeof(fq)-150;++q){const uint32_t k=(g15E8CatN-1-q)%8; if(g15E8CatN-1-q==0)break;
+       one(&g15E8CatLog[k*20],&g15E8CatPp[k*16],&g15E8CatUn[k*16]);}
+     }
     }
    }
    const uint32_t *t=g15M3oSt,*e=g15M3oEt,*a=g15M3oAc;
