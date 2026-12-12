@@ -1424,7 +1424,9 @@ static void g15SbaFix(const G15E4Ctx *e,uint32_t from,uint32_t to) {
 // g15FinN: 0 envios checados, 1 esperaram, 2 estouraram 500 us, 3 maior espera (us), 4 soma (us).
 static int g15FinOn=-1; static uint32_t g15FinN[6] {};
 static void g15FinWait(const G15E4Ctx *e) {
- if(g15FinOn<0)g15FinOn=xgArg("-wex-g15-guc70-nofinwait")?0:1;
+ // v13 (12/12): no modo 3 a espera vem ligada (v12 + -xeguc-finwait: travas da vigia 1,5/min -> 0,12/min, 2858 envios
+ // com o proprio contexto fechando em 25 min); -xeguc-modo3-nofinwait desliga. Limite 1 ms -> 2 ms no modo 3 (5 estouros).
+ if(g15FinOn<0)g15FinOn=g15M3oOn()?(checkKernelArgument("-xeguc-modo3-nofinwait")?0:1):(xgArg("-wex-g15-guc70-nofinwait")?0:1);
  if(!g15FinOn || e->cls!=0)return;
  auto m=g15HangMmio; if(!m)return;
  auto r=[&](uint32_t o){return *reinterpret_cast<volatile uint32_t *>(m+o);};
@@ -1442,7 +1444,8 @@ static void g15FinWait(const G15E4Ctx *e) {
   ++g15FinN[2]; return;
  }
  ++g15FinN[0]; uint32_t us=0; bool mesmo=false;
- for(;us<1000;us+=5) {
+ const uint32_t lim=g15M3oOn()?2000:1000;
+ for(;us<lim;us+=5) {
   const uint32_t st=r(0x2234), hi=r(0x2238);
   if(!(st&0x80))break;                                          // nenhum contexto ativo (ou RC6: le 0)
   if(((hi>>5)&0xFFFF)==e->id)mesmo=true;                        // v8h37b: o proprio fechando = lite restore na janela
@@ -1456,7 +1459,7 @@ static void g15FinWait(const G15E4Ctx *e) {
   IODelay(5);
  }
  if(us)g15Trace(6,e->id|(static_cast<uint32_t>(e->cls)<<20),us,mesmo?1:0);   // v8h38
- if(us){++g15FinN[1]; if(us>=1000)++g15FinN[2]; if(us>g15FinN[3])g15FinN[3]=us; g15FinN[4]+=us; if(mesmo)++g15FinN[5];}
+ if(us){++g15FinN[1]; if(us>=lim)++g15FinN[2]; if(us>g15FinN[3])g15FinN[3]=us; g15FinN[4]+=us; if(mesmo)++g15FinN[5];}
 }
 static int g15FinInfoSysctl SYSCTL_HANDLER_ARGS {
  (void)arg1;(void)arg2;
