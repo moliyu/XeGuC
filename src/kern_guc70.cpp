@@ -4710,6 +4710,47 @@ static void g15E7Fire(thread_call_param_t,thread_call_param_t) {
 // panica com os valores (o log unificado nao guarda as linhas do WEX; o panic fica salvo). -wex-g15-sched4-hangok so
 // registra (G15GucHang) e segue.
 static mach_vm_address_t g15EvtTimeoutOrg {};
+// v9 (12/12, panic da v8 com forcewake confirmado): GuC pronto, motores ociosos, sem G2H de reset, e contextos
+// registrados/ligados (st 3) com trabalho na LRC (head != tail) que nao rodam ha ~30 s, inclusive contextos novos com
+// head 0. Sonda no eventTimeout do modo 3: 1o = reenvia SCHED_CONTEXT (0x1000) a cada contexto pendente e ve se o head
+// anda em 50 ms (andou = aviso perdido); 2o = MODE_SET 0 e 1 (0x1001) nos pendentes com espera propria de 200 ms
+// (sem MODE_DONE = o GuC nao responde por esse contexto). -xeguc-modo3-nosonda desliga.
+// g15M3oPr: 0 pendentes na 1a sonda, 1 SCHED reenviados, 2 andaram, 3 pendentes na 2a, 4 MODE_DONE 0 vindos,
+// 5 MODE_DONE 1 vindos, 6 andaram depois, 7 ids dos 4 primeiros sem resposta (8 bits cada)
+static uint32_t g15M3oPr[8] {};
+static bool g15M3oWaitG2h(uint32_t ms) {
+ for(uint32_t us=0;us<ms*1000;us+=10){uint32_t dummy[4],rn=0; g15Ct70Recv(0x10000,dummy,rn); if(g15Ct70Want[2])return true; IODelay(10);}
+ return false;
+}
+static void g15M3oSonda(uint32_t k) {
+ if(checkKernelArgument("-xeguc-modo3-nosonda") || g15E7Dead || !g15E4Lock || (k!=1 && k!=2))return;
+ IOLockLock(g15E4Lock);
+ uint16_t id[32]; uint32_t hd[32], n=0;
+ for(uint32_t i=0;i<g15E4TabN && n<32;++i){auto &c=g15E4Tab[i]; if(c.st!=3 || !c.cpu || !g15E7Alive(&c))continue;
+  g15E7Flush(c.cpu+0x1000/4,0x40); const uint32_t h=c.cpu[0x1014/4]&0x1FFFFC, t=c.cpu[0x101C/4]&0x1FFFF8;
+  if(h!=t){id[n]=c.id; hd[n]=h; ++n;}}
+ auto moved=[&]()->uint32_t{uint32_t mv=0; for(uint32_t j=0;j<n;++j)for(uint32_t i=0;i<g15E4TabN;++i){auto &c=g15E4Tab[i];
+   if(c.st && c.cpu && c.id==id[j]){g15E7Flush(c.cpu+0x1000/4,0x40); if((c.cpu[0x1014/4]&0x1FFFFC)!=hd[j])++mv; break;}} return mv;};
+ if(k==1) {
+  g15M3oPr[0]=n;
+  for(uint32_t j=0;j<n;++j){const uint32_t q[2] {0x1000,id[j]}; g15E4Fast(q,2); ++g15M3oPr[1];}
+  IOLockUnlock(g15E4Lock); IOSleep(50); IOLockLock(g15E4Lock);
+  g15M3oPr[2]=moved();
+ } else {
+  g15M3oPr[3]=n; uint32_t miss=0;
+  for(uint32_t j=0;j<n && j<8;++j) {
+   g15E4Want(0x1002,id[j],0); {const uint32_t q[3] {0x1001,id[j],0}; g15E4Send(q,3);}
+   if(g15M3oWaitG2h(200))++g15M3oPr[4]; else if(miss<4)g15M3oPr[7]|=(id[j]&0xFFU)<<(8*miss++);
+   g15E4Want(0x1002,id[j],1); {const uint32_t q[3] {0x1001,id[j],1}; g15E4Send(q,3);}
+   if(g15M3oWaitG2h(200))++g15M3oPr[5];
+   g15E4Want(0,0);
+   const uint32_t q2[2] {0x1000,id[j]}; g15E4Fast(q2,2);
+  }
+  IOLockUnlock(g15E4Lock); IOSleep(50); IOLockLock(g15E4Lock);
+  g15M3oPr[6]=moved();
+ }
+ IOLockUnlock(g15E4Lock);
+}
 static uint64_t g15EvtTimeoutWrap(void *self,uint64_t idx,uint64_t c,uint64_t d,uint64_t e,uint64_t f) {
  auto m=g15HangMmio;
  // Passo 2, etapa 1 (10/12): o envio do IGGuC ainda nao chega ao GuC 70, entao um eventTimeout e o fim esperado do
@@ -4723,6 +4764,7 @@ static uint64_t g15EvtTimeoutWrap(void *self,uint64_t idx,uint64_t c,uint64_t d,
   const uint32_t k=__atomic_add_fetch(&g15M3oSt[7],1,__ATOMIC_RELAXED);
   if(k<=8)g15M3oEt[k-1]=static_cast<uint32_t>(idx&0xFF)|static_cast<uint32_t>(g15E8Now()/100000000ULL)<<8;
   m3Panic=lim && k>=lim;
+  if(!m3Panic)g15M3oSonda(k);
   if(m3Panic && !m) {   // sem MMIO: so os contadores (com MMIO o panic sai abaixo, com os registradores dos motores)
    const uint32_t c000=0xFFFFFFFFU;
    const uint32_t *a=g15M3oAc,*t=g15M3oSt,*e=g15M3oEt;
@@ -4796,6 +4838,8 @@ static uint64_t g15EvtTimeoutWrap(void *self,uint64_t idx,uint64_t c,uint64_t d,
         if(rg && sz)wd=rg[((hh&(sz-1))/4)&(sz/4-1)];break;}}
       L+=static_cast<size_t>(snprintf(fq+L,sizeof(fq)-L," %u:rs%x ctl%x h%x t%x es%x id%x/%u/st%u dw%08x",q,rs,ctl,hh,tt,es,who,wpid,wst,wd));
      }
+     L+=static_cast<size_t>(snprintf(fq+L,sizeof(fq)-L," | sonda sched %u/%u andou %u | liga %u: md0 %u md1 %u andou %u semresp %x",
+      g15M3oPr[1],g15M3oPr[0],g15M3oPr[2],g15M3oPr[3],g15M3oPr[4],g15M3oPr[5],g15M3oPr[6],g15M3oPr[7]));
      L+=static_cast<size_t>(snprintf(fq+L,sizeof(fq)-L," | kick%u fw%u%s",g15M3oKickN[0],g15M3oKickN[1],g15M3oKickFn&&g15M3oFwFn?"":" SEMSIMBOLO"));
      L+=static_cast<size_t>(snprintf(fq+L,sizeof(fq)-L," | e7 cat%u reset%u(id%x) falha%u rec%u pend%u",g15E7[0],g15E7[5],g15E7[6],g15E7[7],g15E7[10],
       static_cast<uint32_t>(g15E5PendOn)));
