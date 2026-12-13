@@ -1107,6 +1107,12 @@ static uint32_t g15E4Send(const uint32_t *a,uint32_t n) {
  // etapa 7 v2: sem resposta em 1 s ou H2G cheio = GuC parado (R1 15:52: RCS com CAT error, o GuC preso no reset do
  // motor sem mandar ENGINE_FAILURE) -> recuperacao completa em vez de panic. RESPONSE_FAILURE continua panic.
  if((r==1 || r==2) && !g15E7HangPanic()){g15E7Dead=1;__atomic_or_fetch(&g15E7Want,0x10U,__ATOMIC_RELAXED);g15E7Kick(0,5);return 0xF0000000U;}
+ // v20 (12/12 23:05): depois de 2 recuperacoes, MODE_SET 0 (0x1001) num contexto que a recarga nao refez voltou
+ // e0000090 e deu panic. MODE_SET/DEREGISTER (0x1001/0x4503) num contexto que o GuC nao conhece mais: conta e segue
+ // (o G2H esperado nao vem; a espera e dada como atendida). g15E4St[28] = toleradas, [29] = ultimo codigo, [30] = ultimo id.
+ if((r>>28)!=0xF && ((a[0]&0xFFFF)==0x1001 || (a[0]&0xFFFF)==0x4503) && !checkKernelArgument("-xeguc-h2gstrict")) {
+  ++g15E4St[28]; g15E4St[29]=r|((a[0]&0xFFFF)<<16); g15E4St[30]=n>1?a[1]:0; g15Ct70Want[2]=1; return 0xF0000000U;
+ }
  if((r>>28)!=0xF)g15E4Panic("H2G falhou",a[0],n>1?a[1]:0,r);
  return r;
 }
@@ -2218,7 +2224,7 @@ static bool g15E4Tick() {
   IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70Capture",cap,32+g15CapLen);}
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70V8h",g15V8HSt,sizeof(g15V8HSt));
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70V8hFast",g15V8hFastSt,sizeof(g15V8hFastSt));
- if(g15M3On()){g15M3St[0]=1;g15M3St[12]=g15V8C[9];IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70M3",g15M3St,sizeof(g15M3St));IORegistryEntry::getRegistryRoot()->setProperty("G15M3Seg",g15SegSt,sizeof(g15SegSt));
+ if(g15M3On()){g15M3St[0]=1;g15M3St[12]=g15V8C[9];IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70M3",g15M3St,sizeof(g15M3St));IORegistryEntry::getRegistryRoot()->setProperty("G15M3Seg",g15SegSt,sizeof(g15SegSt));IORegistryEntry::getRegistryRoot()->setProperty("G15M3H2GTol",&g15E4St[28],3*sizeof(uint32_t));
   const uint32_t sn=__atomic_load_n(&g15M3SnN,__ATOMIC_ACQUIRE);
   if(sn!=g15M3SnPub){g15M3SnPub=sn; IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70M3Snap",g15M3Snap,sizeof(g15M3Snap));
    IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70M3SnapN",&g15M3SnPub,sizeof(g15M3SnPub));}
