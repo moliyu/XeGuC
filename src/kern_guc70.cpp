@@ -3555,7 +3555,9 @@ static void g15V8Skip(G15E4Ctx *e,uint32_t h,uint32_t t) {
 struct G15V8H {uint64_t hc; uint32_t tail, n; uint64_t t0, tser; uint8_t waitIdx; uint32_t seg[512]; uint32_t sq[512];};   // modo 3: sq = ordem de chegada do trecho, waitIdx = indice proprio   // v8h3: 512 (60 enchia na Galeria)   // hc: a tabela G15E4Ctx desloca no erase
 // v12 (12/12): 64 -> 256. O panic da janela (18:09) teve 311 envios que passaram sem ordem com a fila cheia (64
 // contextos) e depois a fila em ciclo; no boot seguinte, sem fila cheia, o mesmo teste nao travou.
-constexpr uint32_t kG15V8HMax=256;
+// v18 (12/12): 256 -> 1024. Com 5 Vision + 4K no Safari + Prime Video no Chrome a tabela lotou (cheia 215/395) e a fila
+// ficou em ciclo (21 espera c e c espera 21) com os motores vazios: panics 22:38 e 22:47. ~4 KB por entrada (~4 MB).
+constexpr uint32_t kG15V8HMax=1024;
 static G15V8H g15V8H[kG15V8HMax]; static uint32_t g15V8HN;   // g15V8hSerNow: um contexto saiu (valores podem ter se perdido)
 static volatile uint64_t g15V8hWaitMask {};
 static volatile uint32_t g15V8hIrqPending {};
