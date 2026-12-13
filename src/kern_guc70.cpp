@@ -637,6 +637,7 @@ static bool g15M3oSend(void *igguc,const void *msg,uint32_t flags,void *blk) {
 }
 static uint32_t g15E8CatLog[8*20+4] {};
 static uint32_t g15E8CatPp[8*16] {};   // 10/12: ver g15RelLog
+static uint32_t g15RfSt[8] {}, g15RfLog[8*8] {}; static volatile uint32_t g15RfN {};
 static uint32_t g15E8CatUn[8*16] {};   // 10/12 v5: ver g15UnLog
 static uint32_t g15E8CatFirst[20+16+16] {};   // v11: 1o CAT do boot (registro, caminhada, unmap), ja resolvido
 static uint32_t g15M3oVigLastMs {};           // v11: ms da ultima acao da vigia do modo 3
@@ -2239,6 +2240,7 @@ static bool g15E4Tick() {
  if(g15E7Accel){uint32_t ac[2] {*reinterpret_cast<volatile uint32_t *>(g15E7Accel+0xCF0),*reinterpret_cast<volatile uint32_t *>(g15E7Accel+0xDC8)};
   IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70AccelWait",ac,sizeof(ac));}
  if(g15RelN)IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70Rel",g15RelSt,sizeof(g15RelSt));
+ if(g15RfSt[0]){IORegistryEntry::getRegistryRoot()->setProperty("G15M3RelFree",g15RfSt,sizeof(g15RfSt)); if(g15RfN)IORegistryEntry::getRegistryRoot()->setProperty("G15M3RelFreeLog",g15RfLog,sizeof(g15RfLog));}
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70SemW",g15SemW,sizeof(g15SemW));
  if(g15SLOn())g15SLSample();
  g15V8NoSerial();   // v8e
@@ -4238,6 +4240,46 @@ static uint64_t g15RelRemap(void *pt,const uint64_t *r,uint64_t a,uint64_t b) {
  const uint64_t v=FunctionCast(g15RelRemap,g15RelOrg[2])(pt,r,a,b); g15RelPut(2,pt,r,a,b); return v;
 }
 static uint64_t g15RelDummy(void *pt,const uint64_t *r,uint64_t a) {g15RelPut(3,pt,r,a,0); return FunctionCast(g15RelDummy,g15RelOrg[3])(pt,r,a);}
+// v14 (12/12): origem do CAT do modo 3. IGAccelMemoryMap::releaseFromGPUPageTable (this+0x38 = IOAccelEvent, 8 pares
+// {indice lo32, stamp hi32}; -1 = livre) e a porta da Apple para desmapear um recurso do PPGTT. Antes de chamar a Apple
+// confere se cada par ja passou no slot do indice (o mesmo teste do IOAccelEventMachineFast2::finishEvent). Par pendente
+// = a Apple vai soltar memoria que trabalho na GPU (ou retido na fila) ainda usa -> CAT. Modo 3: espera ate 2 s o slot
+// chegar (-xeguc-norelwait desliga). G15M3RelFree = 0 chamadas, 1 com par pendente, 2 esperou e chegou, 3 estourou,
+// 4 maior espera ms, 5 soma ms, 6 pendentes no pid 0; g15RfLog: 8 ultimos pendentes x 8 dw: ms, pid, indice, stamp,
+// slot, enviado (em+0xFC), ms esperados (0xFFFF = estourou), 4 retornos? (1o retorno baixo).
+static mach_vm_address_t g15RfOrg {};
+static bool g15RfWait() {static int v=-1;if(v<0)v=(g15M3oOn() && !checkKernelArgument("-xeguc-norelwait"))?1:0;return v==1;}
+static uint64_t g15RelFree(void *map) {
+ ++g15RfSt[0];
+ auto accel=g15E7Accel; auto em=accel?*reinterpret_cast<uint8_t *const *>(accel+0x380):nullptr;
+ auto ev=reinterpret_cast<volatile uint64_t *>(reinterpret_cast<uint8_t *>(map)+0x38);
+ if(em) {
+  auto slots=*reinterpret_cast<volatile uint32_t *volatile **>(em+0x28);
+  for(int i=0;slots && i<8;++i) {
+   const uint64_t pr=ev[i]; const int32_t idx=static_cast<int32_t>(pr&0xFFFFFFFFU); if(idx<0 || idx>=64)continue;
+   volatile uint32_t *slot=slots[idx]; if(!slot)continue;
+   const uint32_t want=static_cast<uint32_t>(pr>>32);
+   g15Clf(reinterpret_cast<volatile uint8_t *>(slot)); __asm__ volatile("mfence":::"memory");
+   if(static_cast<int32_t>(want-*slot)<=0)continue;
+   const uint32_t k=__atomic_fetch_add(&g15RfN,1,__ATOMIC_RELAXED); uint32_t *e=&g15RfLog[(k%8)*8];
+   const int pid=g15E4SelfPid?reinterpret_cast<int (*)()>(g15E4SelfPid)():0;
+   ++g15RfSt[1]; if(!pid)++g15RfSt[6];
+   e[0]=static_cast<uint32_t>(g15E8Now()/1000000ULL); e[1]=static_cast<uint32_t>(pid); e[2]=static_cast<uint32_t>(idx); e[3]=want; e[4]=*slot;
+   e[5]=*reinterpret_cast<volatile uint32_t *>(em+0xFC+static_cast<size_t>(idx)*24);
+   e[7]=static_cast<uint32_t>(reinterpret_cast<uintptr_t>(__builtin_return_address(0)));
+   e[6]=0;
+   if(g15RfWait() && ml_get_interrupts_enabled()) {
+    const uint64_t t0=g15E8Now(); bool ok=false;
+    while(g15E8Now()-t0<2000000000ULL){g15Clf(reinterpret_cast<volatile uint8_t *>(slot)); __asm__ volatile("mfence":::"memory");
+     if(static_cast<int32_t>(want-*slot)<=0){ok=true;break;} IOSleep(1);}
+    const uint32_t ms=static_cast<uint32_t>((g15E8Now()-t0)/1000000ULL);
+    if(ok){++g15RfSt[2]; e[6]=ms;} else {++g15RfSt[3]; e[6]=0xFFFF;}
+    if(ms>g15RfSt[4])g15RfSt[4]=ms; g15RfSt[5]+=ms;
+   }
+  }
+ }
+ return FunctionCast(g15RelFree,g15RfOrg)(map);
+}
 // v2 (10/12 09:57): o anel cobria so ~280 ms (~16 mil mapRange/s). Tabela "ultimo evento por pagina": 8192 baldes x 4
 // vias x 4 dw (pagina baixo, pagina alto | tipo << 24, objeto da tabela baixo, ms); cada chamada marca ate 512 paginas.
 static uint32_t g15RelPg[2][8192*4*4] {};   // v3: [0] unmap/dummy, [1] map/remap (o map enchia tudo)
@@ -4884,7 +4926,7 @@ static uint64_t g15EvtTimeoutWrap(void *self,uint64_t idx,uint64_t c,uint64_t d,
   if(m3Panic) {   // modo 3 oficial (10/12 v2 da etapa 2): contadores + motores no N-esimo eventTimeout
    // v4: foto da fila (g15M3Shot) no texto: em voo = idx:valor esperado/slot agora/idade ms/pid; retidos =
    // idx:pid/trechos/idade ms/indices de outras esperas ainda nao cumpridas (mascara 0-31 | 32-63)
-   static char fq[3200]; fq[0]=0;
+   static char fq[4000]; fq[0]=0;
    if(g15M3On()) {
     g15M3Shot();
     const uint32_t *o=g15M3Snap[(__atomic_load_n(&g15M3SnN,__ATOMIC_RELAXED)-1)&3];
@@ -4952,8 +4994,12 @@ static uint64_t g15EvtTimeoutWrap(void *self,uint64_t idx,uint64_t c,uint64_t d,
      if(g15E8CatN) {
       if(g15E8CatN!=g15E8CatDone)g15E8CatResolve();
       auto one=[&](const uint32_t *c,const uint32_t *x,const uint32_t *u){
-       L+=static_cast<size_t>(snprintf(fq+L,sizeof(fq)-L," [c%x f%x va%x%08x000 ip%08x ac%x bb%x pid%u o%x pp%x/%x un%u/%u/%x cs%x t%u]",
-        c[0],c[1],c[3]&0xF,c[2],c[8],c[4],c[6],c[11],c[15],x[0],x[1],u[7],u[1],u[8],c[19],c[10]));};
+       L+=static_cast<size_t>(snprintf(fq+L,sizeof(fq)-L," [c%x f%x va%x%08x000 ip%08x ac%x bb%x pid%u o%x pp%x/%x un%u/%u/%x.%x.%x.%x cs%x t%u]",
+        c[0],c[1],c[3]&0xF,c[2],c[8],c[4],c[6],c[11],c[15],x[0],x[1],u[7],u[1],u[8],u[10],u[12],u[14],c[19],c[10]));};
+      if(L<sizeof(fq)-400){L+=static_cast<size_t>(snprintf(fq+L,sizeof(fq)-L," | relfree %u pend %u ok %u to %u max %u pid0 %u",g15RfSt[0],g15RfSt[1],g15RfSt[2],g15RfSt[3],g15RfSt[4],g15RfSt[6]));
+      for(uint32_t q=0;q<2 && q<g15RfN;++q){const uint32_t *r=&g15RfLog[((g15RfN-1-q)%8)*8];
+       L+=static_cast<size_t>(snprintf(fq+L,sizeof(fq)-L," [t%u p%u i%u w%x s%x e%x ms%u r%x]",r[0],r[1],r[2],r[3],r[4],r[5],r[6],r[7]));}
+      L+=static_cast<size_t>(snprintf(fq+L,sizeof(fq)-L," | e8 drop %u adv %u",g15E8[5],g15E8[4]));}
       L+=static_cast<size_t>(snprintf(fq+L,sizeof(fq)-L," | cats %u:",g15E8CatN));
       if(L<sizeof(fq)-150)one(g15E8CatFirst,g15E8CatFirst+20,g15E8CatFirst+36);
       for(uint32_t q=0;q<3 && q<g15E8CatN && L<sizeof(fq)-150;++q){const uint32_t k=(g15E8CatN-1-q)%8; if(g15E8CatN-1-q==0)break;
@@ -5209,6 +5255,9 @@ __attribute__((noinline)) static void g15Sched4Diag(KernelPatcher &patcher,size_
    {"__ZN31IGHardwarePerProcessPageTable6413mapRangeDummyERK14IGAddressRangey",g15RelDummy,g15RelOrg[3]}};
   const bool ok=patcher.routeMultiple(index,rr,4,address,size);patcher.clearError();
   IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70RelPatch",ok?"Ready":"Failed");
+  KernelPatcher::RouteRequest rf("__ZN16IGAccelMemoryMap23releaseFromGPUPageTableEv",g15RelFree,g15RfOrg);   // v14
+  const bool ok2=patcher.routeMultiple(index,&rf,1,address,size);patcher.clearError();
+  IORegistryEntry::getRegistryRoot()->setProperty("G15M3RelFreePatch",ok2?"Ready":"Failed");
  }
  if(g15Guc70E4 && g15V8hOn() && (g15V8hFastOn() || g15M3On())) {   // modo 3: a bomba acorda pelo stamp
   KernelPatcher::RouteRequest sig("__ZN16IntelAccelerator17signalStampUpdateERK8IGBitSetILm64EE",g15V8hSigStampWrap,g15V8hSigStampOrg);
