@@ -638,6 +638,9 @@ static bool g15M3oSend(void *igguc,const void *msg,uint32_t flags,void *blk) {
 static uint32_t g15E8CatLog[8*20+4] {};
 static uint32_t g15E8CatPp[8*16] {};   // 10/12: ver g15RelLog
 static uint32_t g15RfSt[8] {}, g15RfLog[8*8] {}; static volatile uint32_t g15RfN {};
+// v16: quem esta dentro do releaseFromGPUPageTable e o resumo do evento do recurso (o unmap feito por dentro herda):
+// bit 31 = veio do releaseFromGPUPageTable, 7:0 = pares validos (0 = evento vazio), 15:8 = pendentes, 23:16 = 1o indice.
+static void *volatile g15RfThr {}; static volatile uint32_t g15RfInfo {};
 static uint32_t g15E8CatUn[8*16] {};   // 10/12 v5: ver g15UnLog
 static uint32_t g15E8CatFirst[20+16+16] {};   // v11: 1o CAT do boot (registro, caminhada, unmap), ja resolvido
 static uint32_t g15M3oVigLastMs {};           // v11: ms da ultima acao da vigia do modo 3
@@ -4221,7 +4224,7 @@ static void g15UnPut(const uint64_t *r) {
  const uint32_t k=__atomic_fetch_add(&g15UnN,1,__ATOMIC_RELAXED); uint32_t *e=&g15UnLog[(k%4096)*16];
  e[0]=static_cast<uint32_t>(g15E8Now()/1000000ULL); e[1]=g15E4SelfPid?static_cast<uint32_t>(reinterpret_cast<int (*)()>(g15E4SelfPid)()):0;
  e[2]=static_cast<uint32_t>(r[0]); e[3]=static_cast<uint32_t>(r[0]>>32); e[4]=static_cast<uint32_t>(r[1]);
- uint32_t v=0; e[5]=g15M3Slot(0,v)?v:0xFFFFFFFFU; v=0; e[6]=g15M3Slot(2,v)?v:0xFFFFFFFFU; e[7]=0;
+ uint32_t v=0; e[5]=g15M3Slot(0,v)?v:0xFFFFFFFFU; v=0; e[6]=g15M3Slot(2,v)?v:0xFFFFFFFFU; e[7]=(g15RfThr && g15RfThr==reinterpret_cast<void *>(current_thread()))?g15RfInfo:0;
  auto fp=reinterpret_cast<const uintptr_t *>(__builtin_frame_address(0));
  for(int i=0;i<4;++i) {
   uint64_t ra=0;
@@ -4253,6 +4256,9 @@ static uint64_t g15RelFree(void *map) {
  ++g15RfSt[0];
  auto accel=g15E7Accel; auto em=accel?*reinterpret_cast<uint8_t *const *>(accel+0x380):nullptr;
  auto ev=reinterpret_cast<volatile uint64_t *>(reinterpret_cast<uint8_t *>(map)+0x38);
+ uint32_t np=0,npend=0,fi=0xFF;
+ for(int i=0;i<8;++i){const int32_t idx=static_cast<int32_t>(ev[i]&0xFFFFFFFFU); if(idx>=0 && idx<64){if(!np)fi=static_cast<uint32_t>(idx); ++np;}}
+ if(!np)++g15RfSt[7];   // v16: evento vazio (o recurso nunca entrou num envio, para o kernel)
  if(em) {
   auto slots=*reinterpret_cast<volatile uint32_t *volatile **>(em+0x28);
   for(int i=0;slots && i<8;++i) {
@@ -4261,6 +4267,7 @@ static uint64_t g15RelFree(void *map) {
    const uint32_t want=static_cast<uint32_t>(pr>>32);
    g15Clf(reinterpret_cast<volatile uint8_t *>(slot)); __asm__ volatile("mfence":::"memory");
    if(static_cast<int32_t>(want-*slot)<=0)continue;
+   ++npend;
    const uint32_t k=__atomic_fetch_add(&g15RfN,1,__ATOMIC_RELAXED); uint32_t *e=&g15RfLog[(k%8)*8];
    const int pid=g15E4SelfPid?reinterpret_cast<int (*)()>(g15E4SelfPid)():0;
    ++g15RfSt[1]; if(!pid)++g15RfSt[6];
@@ -4278,7 +4285,10 @@ static uint64_t g15RelFree(void *map) {
    }
   }
  }
- return FunctionCast(g15RelFree,g15RfOrg)(map);
+ g15RfInfo=0x80000000U|np|(npend<<8)|(fi<<16); g15RfThr=reinterpret_cast<void *>(current_thread());
+ const uint64_t rv=FunctionCast(g15RelFree,g15RfOrg)(map);
+ g15RfThr=nullptr;
+ return rv;
 }
 // v2 (10/12 09:57): o anel cobria so ~280 ms (~16 mil mapRange/s). Tabela "ultimo evento por pagina": 8192 baldes x 4
 // vias x 4 dw (pagina baixo, pagina alto | tipo << 24, objeto da tabela baixo, ms); cada chamada marca ate 512 paginas.
@@ -4653,7 +4663,7 @@ static void g15E8CatResolve() {
    if(g15RelOn()){const uint32_t un=__atomic_load_n(&g15UnN,__ATOMIC_ACQUIRE), um=un<4096?un:4096;
     for(uint32_t i=0;i<um;++i){const uint32_t *ue=&g15UnLog[((un-1-i)%4096)*16]; const int32_t age=static_cast<int32_t>(c[10]-ue[0]);
      if(age<0)continue; const uint64_t st=(static_cast<uint64_t>(ue[3])<<32)|ue[2];
-     if(va>=st && va-st<ue[4]){memcpy(u,ue,16*4); u[7]=static_cast<uint32_t>(age); break;}}}
+     if(va>=st && va-st<ue[4]){memcpy(u,ue,16*4); u[6]=ue[7]; u[7]=static_cast<uint32_t>(age); break;}}}
   }
   uint32_t cls=0;
   const uint64_t bba=(static_cast<uint64_t>(c[7]&0xFFFF)<<32)|c[6];
@@ -4994,9 +5004,9 @@ static uint64_t g15EvtTimeoutWrap(void *self,uint64_t idx,uint64_t c,uint64_t d,
      if(g15E8CatN) {
       if(g15E8CatN!=g15E8CatDone)g15E8CatResolve();
       auto one=[&](const uint32_t *c,const uint32_t *x,const uint32_t *u){
-       L+=static_cast<size_t>(snprintf(fq+L,sizeof(fq)-L," [c%x f%x va%x%08x000 ip%08x ac%x bb%x pid%u o%x pp%x/%x un%u/%u/%x.%x.%x.%x cs%x t%u]",
-        c[0],c[1],c[3]&0xF,c[2],c[8],c[4],c[6],c[11],c[15],x[0],x[1],u[7],u[1],u[8],u[10],u[12],u[14],c[19],c[10]));};
-      if(L<sizeof(fq)-400){L+=static_cast<size_t>(snprintf(fq+L,sizeof(fq)-L," | relfree %u pend %u ok %u to %u max %u pid0 %u",g15RfSt[0],g15RfSt[1],g15RfSt[2],g15RfSt[3],g15RfSt[4],g15RfSt[6]));
+       L+=static_cast<size_t>(snprintf(fq+L,sizeof(fq)-L," [c%x f%x va%x%08x000 ip%08x ac%x bb%x pid%u o%x pp%x/%x un%u/%u/%x.%x.%x.%x rf%x cs%x t%u]",
+        c[0],c[1],c[3]&0xF,c[2],c[8],c[4],c[6],c[11],c[15],x[0],x[1],u[7],u[1],u[8],u[10],u[12],u[14],u[6],c[19],c[10]));};
+      if(L<sizeof(fq)-400){L+=static_cast<size_t>(snprintf(fq+L,sizeof(fq)-L," | relfree %u vazio %u pend %u ok %u to %u max %u pid0 %u",g15RfSt[0],g15RfSt[7],g15RfSt[1],g15RfSt[2],g15RfSt[3],g15RfSt[4],g15RfSt[6]));
       for(uint32_t q=0;q<2 && q<g15RfN;++q){const uint32_t *r=&g15RfLog[((g15RfN-1-q)%8)*8];
        L+=static_cast<size_t>(snprintf(fq+L,sizeof(fq)-L," [t%u p%u i%u w%x s%x e%x ms%u r%x]",r[0],r[1],r[2],r[3],r[4],r[5],r[6],r[7]));}
       L+=static_cast<size_t>(snprintf(fq+L,sizeof(fq)-L," | e8 drop %u adv %u",g15E8[5],g15E8[4]));}
