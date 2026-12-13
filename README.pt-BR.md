@@ -16,8 +16,8 @@ O driver da Apple tem dois escalonadores por firmware. O XeGuC roda os dois sobr
 |---|---|---|
 | Boot-arg | `-xeguc-modo3` | nenhum |
 | Ordem entre os apps | no host, antes de o trabalho chegar à GPU (como faz o firmware da própria Apple) | `MI_SEMAPHORE_WAIT` dentro do trabalho da GPU |
-| Computação pesada (Vision, Metal) | a interface continua fluida; três Vision + vídeo 4K, 0 CAT, 0 travas | um Vision só deixa a máquina toda lenta |
-| Depois de um reset de motor do GuC | os contextos ainda não voltam | se recupera (`gpuRestart`) |
+| Computação pesada (Vision, Metal) | a interface continua fluida; dez Vision ao mesmo tempo, ou cinco + vídeo 4K + Prime Video: 0 CAT, 0 resets, 0 travas (com a camada G15 do Metal) | um Vision só deixa a máquina toda lenta |
+| Depois de um reset de motor do GuC | se recupera (recarrega o GuC e registra os contextos de novo) | se recupera (`gpuRestart`) |
 | Testado | 1 máquina, desde a 0.2.0 | várias máquinas, desde a 0.1.0 |
 
 Comum aos dois: SLPC 300-1450 MHz, power gating de mídia, Metal, vídeo (Safari 4K, Chrome), repouso.
@@ -26,7 +26,7 @@ Comum aos dois: SLPC 300-1450 MHz, power gating de mídia, Metal, vídeo (Safari
 
 - Lilu 1.6.4 ou mais novo.
 - WhateverXe com suporte ao XeGuC, de [rodgod-rr/WhateverXe](https://github.com/rodgod-rr/WhateverXe), ramo `modo3-oficial` (serve para os dois escalonadores; o `g15-guc70` só para o 4). O WhateverXe oficial ainda não suporta o XeGuC.
-- Pacote WhateverXe Graphics 0.4.4 ou 0.4.6. Para computação Metal (Vision, Texto ao Vivo) no escalonador 3, também a camada G15 de [rodgod-rr/WhateverXe-Graphics](https://github.com/rodgod-rr/WhateverXe-Graphics), ramo `g15` (correção do prefetch da binding table contra os CAT).
+- Pacote WhateverXe Graphics 0.4.4 ou 0.4.6. Para computação Metal (Vision, Texto ao Vivo) no escalonador 3, também a camada G15 de [rodgod-rr/WhateverXe-Graphics](https://github.com/rodgod-rr/WhateverXe-Graphics), ramo `g15` (prefetch da binding table, STATE_BASE_ADDRESS do compute em todo despacho e invalidação dos caches de estado: as correções dos CAT sob computação pesada; rode `sudo bash g15/tools/aplicar.sh`).
 - **Sem** `-disablegfxfirmware` nos boot-args.
 
 ## Instalação
@@ -62,6 +62,8 @@ Só no escalonador 3:
 | `-xeguc-modo3-nofinwait` | sem a espera (até 2 ms) de o contexto de render anterior fechar antes de um envio |
 | `-xeguc-modo3-novigia` | sem a vigia de 250 ms que religa um contexto parado com o motor ocioso |
 | `-xeguc-modo3-noslotflush` | leitura do slot de stamp sem `clflush` |
+| `wexg15gucpt=<us>` | prazo de preempção do GuC por contexto (padrão 5 s no escalonador 3, 640 ms no 4); com 640 ms os walkers longos do compute eram resetados |
+| `-xeguc-h2gstrict` | panic quando o GuC recusa um mode-set ou deregister de um contexto que ele não conhece mais depois de uma recuperação (padrão: conta e segue) |
 
 Só no escalonador 4:
 

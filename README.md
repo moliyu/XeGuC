@@ -16,8 +16,8 @@ Apple's driver has two firmware schedulers. XeGuC runs both on GuC 70.
 |---|---|---|
 | Boot-arg | `-xeguc-modo3` | none |
 | Ordering between apps | on the host, before the work reaches the GPU (as Apple's own firmware does) | `MI_SEMAPHORE_WAIT` inside the GPU work |
-| Heavy compute (Vision, Metal) | desktop stays fluid; three Vision jobs + 4K video, 0 CAT, 0 stalls | one Vision job slows the whole desktop |
-| After a GuC engine reset | contexts do not come back yet | recovers (`gpuRestart`) |
+| Heavy compute (Vision, Metal) | desktop stays fluid; ten Vision jobs at once, or five + 4K video + Prime Video: 0 CAT, 0 resets, 0 stalls (with the G15 Metal layer) | one Vision job slows the whole desktop |
+| After a GuC engine reset | recovers (GuC reload, contexts registered again) | recovers (`gpuRestart`) |
 | Tested | 1 machine, since 0.2.0 | several machines, since 0.1.0 |
 
 Common to both: SLPC 300-1450 MHz, media power gating, Metal, video (Safari 4K, Chrome), sleep and wake.
@@ -26,7 +26,7 @@ Common to both: SLPC 300-1450 MHz, media power gating, Metal, video (Safari 4K, 
 
 - Lilu 1.6.4 or newer.
 - WhateverXe with XeGuC support, from [rodgod-rr/WhateverXe](https://github.com/rodgod-rr/WhateverXe), branch `modo3-oficial` (works for both schedulers; `g15-guc70` covers scheduler 4 only). The official WhateverXe does not support XeGuC yet.
-- WhateverXe Graphics package 0.4.4 or 0.4.6. For Metal compute (Vision, Live Text) on scheduler 3, also the G15 layer from [rodgod-rr/WhateverXe-Graphics](https://github.com/rodgod-rr/WhateverXe-Graphics), branch `g15` (binding-table prefetch fix against CAT errors).
+- WhateverXe Graphics package 0.4.4 or 0.4.6. For Metal compute (Vision, Live Text) on scheduler 3, also the G15 layer from [rodgod-rr/WhateverXe-Graphics](https://github.com/rodgod-rr/WhateverXe-Graphics), branch `g15` (binding-table prefetch, compute STATE_BASE_ADDRESS on every dispatch and state-cache invalidation: the fixes for the CAT errors under heavy compute; run `sudo bash g15/tools/aplicar.sh`).
 - `-disablegfxfirmware` **removed** from the boot-args.
 
 ## Install
@@ -62,6 +62,8 @@ Scheduler 3 only:
 | `-xeguc-modo3-nofinwait` | no wait (up to 2 ms) for the previous render context to close before a submission |
 | `-xeguc-modo3-novigia` | no 250 ms watchdog that re-enables a context stalled on an idle engine |
 | `-xeguc-modo3-noslotflush` | stamp slot read without `clflush` |
+| `wexg15gucpt=<us>` | GuC preemption timeout per context (default 5 s on scheduler 3, 640 ms on 4); with 640 ms long compute walkers were reset |
+| `-xeguc-h2gstrict` | panic when the GuC refuses a mode-set or deregister for a context it no longer knows after a recovery (default: count and go on) |
 
 Scheduler 4 only:
 

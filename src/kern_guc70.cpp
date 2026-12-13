@@ -236,10 +236,13 @@ static int32_t g15E5PendOn {};   // MODE_SET enable (FAST) sem MODE_DONE ainda
 // Etapa 6 v3: politica por contexto ajustavel (Geekbench 29/11: compute parado com quantum de 1 ms, suspeita de livelock
 // de preempcao). wexg15gucq=<us> (quantum, padrao 1000 do i915), wexg15gucpt=<us> (timeout de preempcao, padrao 640000).
 // Valores em uso em G15Guc70E6[...]: nao ha campo livre, vao no registro G15Guc70Pol.
+static bool g15M3On();
 static uint32_t g15E6Pol(int i) {
  static uint32_t v[2] {0,0}; static bool lido=false;
  if(!lido) {
-  uint32_t q=1000,pt=640000;
+  // v22 (13/12): no modo 3 o padrao do prazo de preempcao e 5 s (Xe no Linux usa 7,5 s no compute). Com 640 ms os walkers
+  // longos do compute (10 Vision) davam CONTEXT_RESET sem CAT e ENGINE_FAILURE; com 5 s, 0/0/0.
+  uint32_t q=1000,pt=g15M3On()?5000000:640000;
   PE_parse_boot_argn("wexg15gucq",&q,sizeof(q)); PE_parse_boot_argn("wexg15gucpt",&pt,sizeof(pt));
   v[0]=q; v[1]=pt; lido=true;
   IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70Pol",v,sizeof(v));

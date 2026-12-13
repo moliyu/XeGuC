@@ -5,6 +5,26 @@ each one is checked byte for byte before it is used.
 
 ## [Unreleased]
 
+## [0.2.0-beta.2] - 2026-12-13
+
+Same reference system. Tested on scheduler 3 with the WhateverXe Graphics G15 layer (`g15` branch, compute SBA fixes):
+ten Vision jobs at once for 13 min, and five Vision jobs + 4K video in Safari + Prime Video in Chrome, with 0 CAT,
+0 context resets, 0 recoveries and 0 stalls.
+
+### Fixed (scheduler 3)
+- Held work is no longer merged when one context holds more than 512 segments: segments now come from a shared pool
+  (4096 blocks of 64). Merging mixed the wait of one submission with the write of another and built false cycles in the
+  queue (panic with the engines idle). Held-context table 256 -> 1024. Counters in `G15M3Seg`.
+- After a GuC recovery, a mode-set or deregister refused for a context the GuC no longer knows is counted
+  (`G15M3H2GTol`) instead of panicking; `-xeguc-h2gstrict` restores the panic.
+- GuC preemption timeout defaults to 5 s on scheduler 3 (was 640 ms; Linux Xe uses 7.5 s on compute engines). Long
+  compute walkers were reset (CONTEXT_RESET and ENGINE_FAILURE without any CAT). `wexg15gucpt=<us>` still overrides it.
+
+### Added
+- On a CAT error, the batch being executed is read through the context's page tables and the last STATE_BASE_ADDRESS,
+  interface-descriptor load, walker and VFE before it are kept, with the base or address that falls in the freed
+  mapping (`G15Guc70CatBb` and the panic text). Diagnostics only.
+
 ## [0.2.0-beta] - 2026-12-12
 
 Branch `modo3-oficial`. Same reference system (macOS 26.7.3 25G342, i5-13450HX, UHD 0xA78B); `XeGuCFirmware.kext` unchanged.
