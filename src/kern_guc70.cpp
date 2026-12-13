@@ -643,6 +643,13 @@ static uint32_t g15RfSt[8] {}, g15RfLog[8*8] {}; static volatile uint32_t g15RfN
 // bit 31 = veio do releaseFromGPUPageTable, 7:0 = pares validos (0 = evento vazio), 15:8 = pendentes, 23:16 = 1o indice.
 static void *volatile g15RfThr {}; static volatile uint32_t g15RfInfo {};
 static uint32_t g15E8CatUn[8*16] {};   // 10/12 v5: ver g15UnLog
+// v21 (13/12): o batch na hora do CAT. Por CAT, 48 dw: 0 flags (bit0 pagina do bb lida, 1 pagina anterior, 2 SBA
+// achado, 3 walker, 4 IDL, 5 VFE; bits 8-15 = bases do SBA dentro do mapa solto do CAT: 8 GS, 9 SS, 10 DS, 11 IO,
+// 12 IS, 13 bindless SS, 14 bindless sampler; bits 16-23 = idem para o walker/IDL: 16 indirect data (IO+off), 17 ID
+// (DS+off)), 1 dw do SBA antes do bb, 2 dw do walker antes do bb, 3..24 SBA (22 dw), 25..28 IDL, 29..43 walker (15),
+// 44..47 VFE dw0..3.
+static uint32_t g15E8CatBb[8*48] {};
+static uint32_t g15CatPg[2048];
 static uint32_t g15E8CatFirst[20+16+16] {};   // v11: 1o CAT do boot (registro, caminhada, unmap), ja resolvido
 static uint32_t g15M3oVigLastMs {};           // v11: ms da ultima acao da vigia do modo 3
 static uint32_t g15RelLog[2048*8] {}; static volatile uint32_t g15RelN {}; static uint32_t g15RelSt[4] {};
@@ -2237,7 +2244,7 @@ static bool g15E4Tick() {
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70Cls",g15E8Cls,sizeof(g15E8Cls));
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70Cat",g15E8CatLog,sizeof(g15E8CatLog));
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70CatPp",g15E8CatPp,sizeof(g15E8CatPp));
- IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70CatUn",g15E8CatUn,sizeof(g15E8CatUn));
+ IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70CatUn",g15E8CatUn,sizeof(g15E8CatUn));IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70CatBb",g15E8CatBb,sizeof(g15E8CatBb));
  // 10/12: prazo do IOAccelEventMachine2::waitForStamp (IOAcceleratorFamily2 0x1299c): 1 s, e se o stamp nao andou mais
  // (accel+0xCF0 - 1) s; vencido, devolve 0xE00002D6 e o finishEvent segue para o release_pte (unmap com trabalho em voo).
  // accel+0xDC8 = contador de deviceTerminated (faz a espera devolver sucesso). Publica os dois (so leitura).
@@ -4693,6 +4700,43 @@ static bool g15G70RouteSleep(KernelPatcher &patcher,mach_vm_address_t address,si
 
 // Etapa 8b: completa as entradas novas do g15E8CatLog com o contexto (sob g15E4Lock, antes de qualquer reparo: o anel
 // pendente ainda intacto). Le o anel de head a tail atras de MI_BATCH_BUFFER_START (0x31: dw1 baixo, dw2 alto).
+static bool g15SbaWalk(uint64_t pml4,uint64_t va,uint64_t &pa);
+static bool g15RdPage(uint64_t pml4,uint64_t va,uint32_t *out) {   // 4 KB da VA (pagina), so leitura
+ uint64_t pa=0; if(!pml4 || !g15SbaWalk(pml4,va&~0xFFFULL,pa))return false;
+ auto md=IOMemoryDescriptor::withPhysicalAddress(static_cast<IOPhysicalAddress>(pa&~0xFFFULL),4096,kIODirectionIn);
+ if(!md)return false;
+ auto m=md->createMappingInTask(kernel_task,0,kIOMapAnywhere|kIOMapReadOnly|kIOMapDefaultCache); md->release();
+ if(!m)return false;
+ auto v=reinterpret_cast<volatile uint32_t *>(m->getVirtualAddress());
+ for(uint32_t i=0;i<1024;i+=16)g15Clf(v+i);
+ __asm__ volatile("mfence":::"memory");
+ for(uint32_t i=0;i<1024;++i)out[i]=v[i];
+ m->release(); return true;
+}
+static void g15CatBatch(uint32_t k,const uint32_t *c,const uint32_t *u) {
+ uint32_t *o=&g15E8CatBb[(k%8)*48]; bzero(o,48*4);
+ const uint64_t pml4=(static_cast<uint64_t>(c[17])<<32)|c[16];
+ const uint64_t bba=(static_cast<uint64_t>(c[7]&0xFFFF)<<32)|(c[6]&~3U);
+ if(!pml4 || !bba)return;
+ const uint64_t pg=bba&~0xFFFULL;
+ if(g15RdPage(pml4,pg,g15CatPg+1024))o[0]|=1; else return;
+ const bool prev=g15RdPage(pml4,pg-0x1000,g15CatPg); if(prev)o[0]|=2;
+ const int32_t cur=1024+static_cast<int32_t>((bba&0xFFF)/4), lo=prev?0:1024;
+ auto find=[&](uint32_t hdr,int32_t &at)->bool{for(int32_t i=cur;i>=lo;--i)if(g15CatPg[i]==hdr){at=i;return true;}return false;};
+ int32_t a=0;
+ if(find(0x61010014U,a) && a+22<=2048){o[0]|=4; o[1]=static_cast<uint32_t>(cur-a); for(int j=0;j<22;++j)o[3+j]=g15CatPg[a+j];}
+ if(find(0x70020002U,a) && a+4<=2048){o[0]|=16; for(int j=0;j<4;++j)o[25+j]=g15CatPg[a+j];}
+ if(find(0x7105000dU,a) && a+15<=2048){o[0]|=8; o[2]=static_cast<uint32_t>(cur-a); for(int j=0;j<15;++j)o[29+j]=g15CatPg[a+j];}
+ if(find(0x70000007U,a) && a+4<=2048){o[0]|=32; for(int j=0;j<4;++j)o[44+j]=g15CatPg[a+j];}
+ const uint64_t st=(static_cast<uint64_t>(u[3])<<32)|u[2], sz=u[4];
+ if(!st || !sz || !(o[0]&4))return;
+ auto in=[&](uint64_t b){b&=0x0000FFFFFFFFF000ULL; return b>=st && b<st+sz;};
+ auto base=[&](int dw){return (static_cast<uint64_t>(o[3+dw+1]&0xFFFF)<<32)|o[3+dw];};
+ const int dws[7]={1,4,6,8,10,16,19};
+ for(int i=0;i<7;++i)if(in(base(dws[i])))o[0]|=1U<<(8+i);
+ if(o[0]&8 && in(base(8)+o[29+3]))o[0]|=1U<<16;    // walker DW3 = indirect data start (IO base)
+ if(o[0]&16 && in(base(6)+o[25+3]))o[0]|=1U<<17;   // IDL DW3 = ID offset (DS base)
+}
 static void g15E8CatResolve() {
  const uint32_t n=g15E8CatN; uint32_t k=g15E8CatDone;
  if(n-k>8)k=n-8;
@@ -4718,6 +4762,7 @@ static void g15E8CatResolve() {
      if(age<0)continue; const uint64_t st=(static_cast<uint64_t>(ue[3])<<32)|ue[2];
      if(va>=st && va-st<ue[4]){memcpy(u,ue,16*4); u[6]=ue[7]; u[7]=static_cast<uint32_t>(age); break;}}}
   }
+  g15CatBatch(k,c,&g15E8CatUn[(k%8)*16]);   // v21
   uint32_t cls=0;
   const uint64_t bba=(static_cast<uint64_t>(c[7]&0xFFFF)<<32)|c[6];
   if(bba && va>=(bba&~0xFFFULL) && va<bba+0x100000)cls=2;
@@ -5067,6 +5112,9 @@ static uint64_t g15EvtTimeoutWrap(void *self,uint64_t idx,uint64_t c,uint64_t d,
       if(L<sizeof(fq)-150)one(g15E8CatFirst,g15E8CatFirst+20,g15E8CatFirst+36);
       for(uint32_t q=0;q<3 && q<g15E8CatN && L<sizeof(fq)-150;++q){const uint32_t k=(g15E8CatN-1-q)%8; if(g15E8CatN-1-q==0)break;
        one(&g15E8CatLog[k*20],&g15E8CatPp[k*16],&g15E8CatUn[k*16]);}
+      for(uint32_t q=0;q<2 && q<g15E8CatN && L<sizeof(fq)-200;++q){const uint32_t *o=&g15E8CatBb[((g15E8CatN-1-q)%8)*48];   // v21
+       L+=static_cast<size_t>(snprintf(fq+L,sizeof(fq)-L," [bb f%x sba-%u gs%x%08x ds%x%08x io%x%08x is%x%08x wk-%u ind%x idl%x]",
+        o[0],o[1],o[5]&0xFFFF,o[4],o[10]&0xFFFF,o[9],o[12]&0xFFFF,o[11],o[14]&0xFFFF,o[13],o[2],o[32],o[28]));}
      }
     }
    }
@@ -5318,9 +5366,11 @@ __attribute__((noinline)) static void g15Sched4Diag(KernelPatcher &patcher,size_
    {"__ZN31IGHardwarePerProcessPageTable6413mapRangeDummyERK14IGAddressRangey",g15RelDummy,g15RelOrg[3]}};
   const bool ok=patcher.routeMultiple(index,rr,4,address,size);patcher.clearError();
   IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70RelPatch",ok?"Ready":"Failed");
-  KernelPatcher::RouteRequest rf("__ZN16IGAccelMemoryMap23releaseFromGPUPageTableEv",g15RelFree,g15RfOrg);   // v14
-  const bool ok2=patcher.routeMultiple(index,&rf,1,address,size);patcher.clearError();
-  IORegistryEntry::getRegistryRoot()->setProperty("G15M3RelFreePatch",ok2?"Ready":"Failed");
+  if(checkKernelArgument("-xeguc-relfree")) {   // v21: a medida da v14-v20 so com boot-arg (custo em cada liberacao)
+   KernelPatcher::RouteRequest rf("__ZN16IGAccelMemoryMap23releaseFromGPUPageTableEv",g15RelFree,g15RfOrg);   // v14
+   const bool ok2=patcher.routeMultiple(index,&rf,1,address,size);patcher.clearError();
+   IORegistryEntry::getRegistryRoot()->setProperty("G15M3RelFreePatch",ok2?"Ready":"Failed");
+  }
  }
  if(g15Guc70E4 && g15V8hOn() && (g15V8hFastOn() || g15M3On())) {   // modo 3: a bomba acorda pelo stamp
   KernelPatcher::RouteRequest sig("__ZN16IntelAccelerator17signalStampUpdateERK8IGBitSetILm64EE",g15V8hSigStampWrap,g15V8hSigStampOrg);
