@@ -637,6 +637,7 @@ static bool g15M3oSend(void *igguc,const void *msg,uint32_t flags,void *blk) {
 }
 static uint32_t g15E8CatLog[8*20+4] {};
 static uint32_t g15E8CatPp[8*16] {};   // 10/12: ver g15RelLog
+static uint32_t g15SegSt[4] {};   // 0 blocos em uso, 1 maximo, 2 juntados por falta de bloco, 3 maior n de um contexto
 static uint32_t g15RfSt[8] {}, g15RfLog[8*8] {}; static volatile uint32_t g15RfN {};
 // v16: quem esta dentro do releaseFromGPUPageTable e o resumo do evento do recurso (o unmap feito por dentro herda):
 // bit 31 = veio do releaseFromGPUPageTable, 7:0 = pares validos (0 = evento vazio), 15:8 = pendentes, 23:16 = 1o indice.
@@ -2217,7 +2218,7 @@ static bool g15E4Tick() {
   IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70Capture",cap,32+g15CapLen);}
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70V8h",g15V8HSt,sizeof(g15V8HSt));
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70V8hFast",g15V8hFastSt,sizeof(g15V8hFastSt));
- if(g15M3On()){g15M3St[0]=1;g15M3St[12]=g15V8C[9];IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70M3",g15M3St,sizeof(g15M3St));
+ if(g15M3On()){g15M3St[0]=1;g15M3St[12]=g15V8C[9];IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70M3",g15M3St,sizeof(g15M3St));IORegistryEntry::getRegistryRoot()->setProperty("G15M3Seg",g15SegSt,sizeof(g15SegSt));
   const uint32_t sn=__atomic_load_n(&g15M3SnN,__ATOMIC_ACQUIRE);
   if(sn!=g15M3SnPub){g15M3SnPub=sn; IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70M3Snap",g15M3Snap,sizeof(g15M3Snap));
    IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70M3SnapN",&g15M3SnPub,sizeof(g15M3SnPub));}
@@ -3552,7 +3553,36 @@ static void g15V8Skip(G15E4Ctx *e,uint32_t h,uint32_t t) {
 // (a cada envio e a cada 1 ms enquanto houver retido) solta trecho a trecho quando o slot chega: a espera ja satisfeita
 // nao prende o motor. Espera retida ha mais de 100 ms passa pelo g15V8Ser (valor de contexto morto -> rebaixa). Recuperacao,
 // restart, troca de LRCA/solta e recarga soltam tudo antes (o caminho antigo enxerga o anel inteiro). -wex-g15-guc70-nohold.
-struct G15V8H {uint64_t hc; uint32_t tail, n; uint64_t t0, tser; uint8_t waitIdx; uint32_t seg[512]; uint32_t sq[512];};   // modo 3: sq = ordem de chegada do trecho, waitIdx = indice proprio   // v8h3: 512 (60 enchia na Galeria)   // hc: a tabela G15E4Ctx desloca no erase
+// v19 (12/12): trechos em blocos de 64 de um banco comum (4096 blocos = 2 MB), ate 64 blocos por contexto (~4096
+// trechos). Antes: 512 fixos por contexto e, cheio, o trecho novo era juntado ao ultimo; o trecho juntado misturava espera
+// e escrita de envios diferentes e a fila criava ciclos falsos (panics 22:38/22:47, "cheia" 215/395). Agora so junta se o
+// banco ou os 64 blocos acabarem (g15SegSt[2], nunca visto).
+struct G15V8H {uint64_t hc; uint32_t tail, n; uint64_t t0, tser; uint8_t waitIdx; uint16_t nch, head; uint16_t ch[64];};
+struct G15SegE {uint32_t seg, sq;};
+constexpr uint32_t kG15SegCh=64, kG15SegPool=4096;
+static G15SegE g15SegPool[kG15SegPool][kG15SegCh];
+static uint16_t g15SegFree[kG15SegPool]; static uint32_t g15SegFreeN, g15SegInit;
+static G15SegE &g15SegAt(G15V8H &h,uint32_t j){const uint32_t p=h.head+j; return g15SegPool[h.ch[p/kG15SegCh]][p%kG15SegCh];}
+static bool g15SegPush(G15V8H &h,uint32_t from,uint32_t sq) {
+ if(!g15SegInit){for(uint32_t i=0;i<kG15SegPool;++i)g15SegFree[i]=static_cast<uint16_t>(kG15SegPool-1-i); g15SegFreeN=kG15SegPool; g15SegInit=1;}
+ const uint32_t p=h.head+h.n;
+ if(p/kG15SegCh>=h.nch) {
+  if(h.nch>=64 || !g15SegFreeN){++g15SegSt[2]; return false;}
+  h.ch[h.nch++]=g15SegFree[--g15SegFreeN]; ++g15SegSt[0]; if(g15SegSt[0]>g15SegSt[1])g15SegSt[1]=g15SegSt[0];
+ }
+ auto &x=g15SegPool[h.ch[p/kG15SegCh]][p%kG15SegCh]; x.seg=from; x.sq=sq; ++h.n; if(h.n>g15SegSt[3])g15SegSt[3]=h.n;
+ return true;
+}
+static void g15SegPop(G15V8H &h,uint32_t k) {   // tira os k primeiros
+ if(k>h.n)k=h.n; h.n-=k; h.head=static_cast<uint16_t>(h.head+k);
+ while(h.nch && (h.head>=kG15SegCh || (!h.n && h.head))) {
+  if(!h.n){for(uint32_t i=0;i<h.nch;++i){g15SegFree[g15SegFreeN++]=h.ch[i]; --g15SegSt[0];} h.nch=0; h.head=0; break;}
+  g15SegFree[g15SegFreeN++]=h.ch[0]; --g15SegSt[0];
+  for(uint32_t i=1;i<h.nch;++i)h.ch[i-1]=h.ch[i]; --h.nch; h.head=static_cast<uint16_t>(h.head-kG15SegCh);
+ }
+}
+static void g15SegClear(G15V8H &h){for(uint32_t i=0;i<h.nch;++i){g15SegFree[g15SegFreeN++]=h.ch[i]; --g15SegSt[0];} h.nch=0; h.head=0; h.n=0;}
+static void g15SegNew(G15V8H &h){h.nch=0; h.head=0; h.n=0;}
 // v12 (12/12): 64 -> 256. O panic da janela (18:09) teve 311 envios que passaram sem ordem com a fila cheia (64
 // contextos) e depois a fila em ciclo; no boot seguinte, sem fila cheia, o mesmo teste nao travou.
 // v18 (12/12): 256 -> 1024. Com 5 Vision + 4K no Safari + Prime Video no Chrome a tabela lotou (cheia 215/395) e a fila
@@ -3603,13 +3633,13 @@ static bool g15V8hReady(const G15E4Ctx *e,uint32_t d) {
 static void g15V8hArm() {
  if(!g15V8hCall)return; uint64_t dl=0; clock_interval_to_deadline(1,kMillisecondScale,&dl); thread_call_enter_delayed(g15V8hCall,dl);
 }
-static void g15V8hDel(G15V8H *h) {*h=g15V8H[--g15V8HN]; g15V8HSt[5]=g15V8HN; g15V8hRefreshMask();}
+static void g15V8hDel(G15V8H *h) {g15SegClear(*h); *h=g15V8H[--g15V8HN]; g15V8HSt[5]=g15V8HN; g15V8hRefreshMask();}
 // trecho novo [from,tail) de e: retem? (sob g15E4Lock)
 static bool g15V8hTry(G15E4Ctx *e,uint32_t from,uint32_t tail) {
  if(g15M3On())return g15M3Try(e,from,tail);   // modo 3: fila FIFO por indice
  if(auto h=g15V8HN?g15V8hFind(e):nullptr) {
-  if(h->n<512){h->seg[h->n++]=from; h->tail=tail; ++g15V8HSt[1]; return true;}
-  h->tail=tail; ++g15V8HSt[7]; return true;   // v8h3 cheio: junta ao ultimo trecho (nunca solta espera nao satisfeita)
+  if(g15SegPush(*h,from,0)){h->tail=tail; ++g15V8HSt[1]; return true;}
+  h->tail=tail; return true;   // v8h3 cheio: junta ao ultimo trecho (nunca solta espera nao satisfeita)
  }
  volatile uint32_t *ring=nullptr; uint32_t sz=0; int32_t idx=-1;
  const auto scan=g15V8hScan(e,from,tail,ring,sz,idx);
@@ -3619,7 +3649,7 @@ static bool g15V8hTry(G15E4Ctx *e,uint32_t from,uint32_t tail) {
    ++g15V8hFastSt[0];
   } else {
    if(g15V8HN>=kG15V8HMax){++g15V8HSt[7];XEGUCV8HFast::clearOwnSent(e->ownIdx,e->ownSent);return false;}
-   auto &h=g15V8H[g15V8HN++]; h.hc=e->hc; h.tail=tail; h.n=1; h.seg[0]=from; h.t0=h.tser=g15V8hNow();
+   auto &h=g15V8H[g15V8HN++]; h.hc=e->hc; h.tail=tail; g15SegNew(h); if(!g15SegPush(h,from,0)){--g15V8HN;++g15V8HSt[7];XEGUCV8HFast::clearOwnSent(e->ownIdx,e->ownSent);return false;} h.t0=h.tser=g15V8hNow();
    h.waitIdx=(idx>=0 && idx<64)?static_cast<uint8_t>(idx):0xFFU;
    ++g15V8HSt[0]; g15V8HSt[5]=g15V8HN; if(g15V8HN>g15V8HSt[6])g15V8HSt[6]=g15V8HN;
    g15V8hRefreshMask();
@@ -3665,15 +3695,15 @@ static void g15V8hPump() {   // sob g15E4Lock
   int16_t simIdx=e->ownIdx; uint32_t simSent=e->ownSent; bool simReady=(e->st==3);
   uint32_t k=0;
   while(k<h.n) {
-   const uint32_t to=k+1<h.n?h.seg[k+1]:h.tail;
+   const uint32_t to=k+1<h.n?g15SegAt(h,k+1).seg:h.tail;
    volatile uint32_t *ring=nullptr; uint32_t sz=0; int32_t idx=-1;
-   auto scan=g15V8hScan(e,h.seg[k],to,ring,sz,idx);
+   auto scan=g15V8hScan(e,g15SegAt(h,k).seg,to,ring,sz,idx);
    if(scan.hasWait && !g15V8hReady(e,scan.waitVal)) {
     if(XEGUCV8HFast::canSelfBypass(fast,simReady,simIdx,simSent,idx,scan.waitVal)) {
      ++g15V8hFastSt[1];
     } else if(k==0 && (g15V8hSerNow || (now-h.t0>100000000ULL && now-h.tser>100000000ULL))) {   // espera velha: o valor ainda vem de alguem vivo?
      h.tser=now; const uint32_t r0=g15V8C[3]; g15V8Ser(e,ring,scan.waitOffset,sz); if(g15V8C[3]!=r0)++g15V8HSt[4];
-     scan=g15V8hScan(e,h.seg[k],to,ring,sz,idx);
+     scan=g15V8hScan(e,g15SegAt(h,k).seg,to,ring,sz,idx);
      if(scan.hasWait && !g15V8hReady(e,scan.waitVal) && !XEGUCV8HFast::canSelfBypass(fast,simReady,simIdx,simSent,idx,scan.waitVal))break;
     } else break;
    }
@@ -3688,9 +3718,8 @@ static void g15V8hPump() {   // sob g15E4Lock
   if(fast){e->ownIdx=simIdx; e->ownSent=simSent;}
   ++g15V8HSt[2];
   if(k>=h.n){g15V8hGo(e,h.tail,now-h.t0);g15V8hDel(&h);continue;}
-  g15V8hGo(e,h.seg[k],now-h.t0);
-  for(uint32_t j=k;j<h.n;++j)h.seg[j-k]=h.seg[j];
-  h.n-=k; h.t0=h.tser=now; ++i;
+  g15V8hGo(e,g15SegAt(h,k).seg,now-h.t0);
+  g15SegPop(h,k); h.t0=h.tser=now; ++i;
  }
  g15V8hSerNow=false;
  g15V8hRefreshMask();
@@ -3808,9 +3837,9 @@ static void g15M3Shot() {
  }
  for(uint32_t i=0;i<g15V8HN && nh<32;++i) {
   auto &h=g15V8H[i]; uint32_t *w=o+4+16*8+nh*8; auto e=g15E4Find(h.hc);
-  w[0]=h.waitIdx; w[1]=idOf(e); w[2]=e?e->pid:0; w[3]=h.n; w[4]=h.sq[0]; w[5]=static_cast<uint32_t>((now-h.t0)/1000000ULL);
+  w[0]=h.waitIdx; w[1]=idOf(e); w[2]=e?e->pid:0; w[3]=h.n; w[4]=g15SegAt(h,0).sq; w[5]=static_cast<uint32_t>((now-h.t0)/1000000ULL);
   if(e && h.waitIdx<64) {
-   const auto s=g15M3Scan(e,h.seg[0],h.n>1?h.seg[1]:h.tail,h.waitIdx); uint64_t wm=0;
+   const auto s=g15M3Scan(e,g15SegAt(h,0).seg,h.n>1?g15SegAt(h,1).seg:h.tail,h.waitIdx); uint64_t wm=0;
    if(s.parseOk && !g15M3WaitsOk(s,wm)){w[6]=static_cast<uint32_t>(wm); w[7]=static_cast<uint32_t>(wm>>32);}
   }
   ++nh;
@@ -3825,8 +3854,8 @@ static bool g15M3Try(G15E4Ctx *e,uint32_t from,uint32_t tail) {
  g15V8NoSerial();   // o mais cedo possivel (a vigia tambem aplica)
  const uint32_t sq=++g15M3Seq;
  if(auto h=g15V8HN?g15V8hFind(e):nullptr) {   // contexto ja na fila: o trecho vai para o fim dela
-  if(h->n<512){h->sq[h->n]=sq; h->seg[h->n++]=from; h->tail=tail; ++g15M3St[2]; return true;}
-  h->tail=tail; ++g15M3St[11]; return true;   // cheio: junta ao ultimo trecho
+  if(g15SegPush(*h,from,sq)){h->tail=tail; ++g15M3St[2]; return true;}
+  h->tail=tail; return true;   // sem bloco (g15SegSt[2]): junta ao ultimo trecho
  }
  const int32_t idx=g15E8Idx(e);
  const auto s=g15M3Scan(e,from,tail,idx);
@@ -3845,7 +3874,7 @@ static bool g15M3Try(G15E4Ctx *e,uint32_t from,uint32_t tail) {
   return false;
  }
  if(g15V8HN>=kG15V8HMax){++g15M3St[11];return false;}
- auto &h=g15V8H[g15V8HN++]; h.hc=e->hc; h.tail=tail; h.n=1; h.seg[0]=from; h.sq[0]=sq; h.t0=h.tser=now;
+ auto &h=g15V8H[g15V8HN++]; h.hc=e->hc; h.tail=tail; g15SegNew(h); if(!g15SegPush(h,from,sq)){--g15V8HN;++g15M3St[11];return false;} h.t0=h.tser=now;
  h.waitIdx=static_cast<uint8_t>(idx);
  ++g15M3St[1]; g15V8HSt[5]=g15V8HN; if(g15V8HN>g15M3St[13])g15M3St[13]=g15V8HN;
  if(cross && !busy){g15M3CrossSq[idx]=sq; g15M3CrossT[idx]=now; ++g15M3St[7]; __atomic_or_fetch(&g15M3CrossMask,wm,__ATOMIC_RELAXED);}
@@ -3868,7 +3897,7 @@ static void g15M3Pump() {   // sob g15E4Lock
   int16_t best[64]; memset(best,-1,sizeof(best));   // cabeca de cada indice = trecho mais antigo (menor sq)
   for(uint32_t i=0;i<g15V8HN;++i) {
    const uint32_t x=g15V8H[i].waitIdx; if(x>=64)continue;
-   if(best[x]<0 || static_cast<int32_t>(g15V8H[i].sq[0]-g15V8H[best[x]].sq[0])<0)best[x]=static_cast<int16_t>(i);
+   if(best[x]<0 || static_cast<int32_t>(g15SegAt(g15V8H[i],0).sq-g15SegAt(g15V8H[best[x]],0).sq)<0)best[x]=static_cast<int16_t>(i);
   }
   bool moved=false; cm=0;
   for(uint32_t x=0;x<64 && !moved;++x) {
@@ -3877,11 +3906,11 @@ static void g15M3Pump() {   // sob g15E4Lock
    const bool same=!g15M3FlyFree(x,now) && g15M3Fly[x].hc==h.hc;   // v2: em voo do mesmo contexto nao segura
    if(g15M3Fly[x].busy && !same)continue;
    G15E4Ctx *e=g15E4Find(h.hc); if(!e)continue;
-   const uint32_t to=h.n>1?h.seg[1]:h.tail;
-   const auto s=g15M3Scan(e,h.seg[0],to,static_cast<int32_t>(x));
+   const uint32_t to=h.n>1?g15SegAt(h,1).seg:h.tail;
+   const auto s=g15M3Scan(e,g15SegAt(h,0).seg,to,static_cast<int32_t>(x));
    uint64_t wm=0;
    if(s.parseOk && g15M3CrossOn() && !g15M3WaitsOk(s,wm)) {
-    if(g15M3CrossSq[x]!=h.sq[0]){g15M3CrossSq[x]=h.sq[0]; g15M3CrossT[x]=now; ++g15M3St[7];}
+    if(g15M3CrossSq[x]!=g15SegAt(h,0).sq){g15M3CrossSq[x]=g15SegAt(h,0).sq; g15M3CrossT[x]=now; ++g15M3St[7];}
     // 10/12: xeguc-modo3-crossms=N muda os 100 ms (0 = nunca vai antes da espera cumprida). Panic da v3 no modo 3:
     // 10 saidas destas e o BCS preso num MI_SEMAPHORE_WAIT.
     static uint64_t crossNs=~0ULL; if(crossNs==~0ULL){uint32_t ms=g15M3oOn()?0:100;PE_parse_boot_argn("xeguc-modo3-crossms",&ms,sizeof(ms));crossNs=ms?ms*1000000ULL:~1ULL;}
@@ -3892,7 +3921,7 @@ static void g15M3Pump() {   // sob g15E4Lock
    if(!s.parseOk)++g15M3St[6];
    else if(same){if(s.hasOwnWrite){g15M3Fly[x].val=s.ownWriteVal; g15M3Fly[x].t=now; g15M3Fly[x].nov=0;} ++g15M3St[17];}
    else g15M3FlyMark(x,e,s,now);
-   if(h.n>1){for(uint32_t j=1;j<h.n;++j){h.seg[j-1]=h.seg[j]; h.sq[j-1]=h.sq[j];} --h.n; h.t0=h.tser=now;}
+   if(h.n>1){g15SegPop(h,1); h.t0=h.tser=now;}
    else g15V8hDel(&h);
    moved=true;
   }
@@ -4973,7 +5002,7 @@ static uint64_t g15EvtTimeoutWrap(void *self,uint64_t idx,uint64_t c,uint64_t d,
      L+=static_cast<size_t>(snprintf(fq+L,sizeof(fq)-L," %x/c%x/%x:",h.waitIdx,e->id,e->cls));
      for(uint32_t sg=0;sg<2;++sg) {
       const uint32_t j=sg?h.n-1:0; if(sg && h.n<2)break;
-      const uint32_t fr=h.seg[j], to=(j+1<h.n)?h.seg[j+1]:h.tail;
+      const uint32_t fr=g15SegAt(h,j).seg, to=(j+1<h.n)?g15SegAt(h,j+1).seg:h.tail;
       const auto sc=g15M3Scan(e,fr,to,h.waitIdx); uint32_t cv=0; g15M3Slot(h.waitIdx,cv);
       L+=static_cast<size_t>(snprintf(fq+L,sizeof(fq)-L,"%s%s%x>%x",sg?" ult":"",sc.parseOk?"":"!",sc.hasOwnWrite?sc.ownWriteVal:0xFFFFFFFFU,cv));
       for(uint32_t k=0;k<sc.nWait && k<3;++k){uint32_t v=0; g15M3Slot(sc.wait[k].idx,v);
@@ -5040,10 +5069,10 @@ static uint64_t g15EvtTimeoutWrap(void *self,uint64_t idx,uint64_t c,uint64_t d,
    panic("G15 modo3 etapa 2: eventTimeout #%u idx %u tipo %u | msgs %u mask %x push %u desc %u ult %x cleanup %u | E4 envios %u"
     " ids %u | et %x %x %x %x %x %x %x %x | c000=%08x dw0=%08x | RCS h=%x t=%x acthd=%x ipehr=%08x idone=%08x bb=%x els=%08x:%08x"
     " | BCS h=%x t=%x acthd=%x ipehr=%08x | VCS h=%x t=%x acthd=%x ipehr=%08x | FAULT %08x tlb=%08x:%08x | BCS esr=%08x eir=%08x"
-    " | fila retidos %u soltos %u voo %u 5s %u maior %u cross %u/%u novsolto %u semordem %u cheia %u | msgs %x %x %x %x %x %x %x %x | %s",t[7],static_cast<unsigned>(idx),rtype,t[2],t[4],t[8],t[9],t[10],t[11],g15E4St[0],g15E4St[1],
+    " | fila retidos %u soltos %u voo %u 5s %u maior %u cross %u/%u novsolto %u semordem %u cheia %u juntou %u blocos %u/%u nmax %u | msgs %x %x %x %x %x %x %x %x | %s",t[7],static_cast<unsigned>(idx),rtype,t[2],t[4],t[8],t[9],t[10],t[11],g15E4St[0],g15E4St[1],
     e[0],e[1],e[2],e[3],e[4],e[5],e[6],e[7],guc,dw0,v[0][0],v[0][1],v[0][2],v[0][3],v[0][4],v[0][5],v[0][7],v[0][8],
     v[1][0],v[1][1],v[1][2],v[1][3],v[2][0],v[2][1],v[2][2],v[2][3],flt,fd0,fd1,bes,bei,
-    g15M3St[1],g15M3St[3],g15M3St[4],g15M3St[10],g15M3St[13],g15M3St[7],g15M3St[8],g15M3St[19],g15M3St[6],g15M3St[11],a[8],a[9],a[10],a[11],a[12],a[13],a[14],a[15],fq);
+    g15M3St[1],g15M3St[3],g15M3St[4],g15M3St[10],g15M3St[13],g15M3St[7],g15M3St[8],g15M3St[19],g15M3St[6],g15M3St[11],g15SegSt[2],g15SegSt[0],g15SegSt[1],g15SegSt[3],a[8],a[9],a[10],a[11],a[12],a[13],a[14],a[15],fq);
   }
   // GuC 70 (etapa 5 v3): mesmo panic, mas com o estado do envio 70 (contadores, G2H, CTB, semaforos, CCID)
   // Etapa 7: sem -wex-g15-guc70-hangpanic o timeout vira recuperacao. No escalonador 4 o eventTimeout da Apple nao faz
