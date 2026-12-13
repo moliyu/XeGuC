@@ -703,7 +703,7 @@ static void g15Ct70OnEvent(const uint32_t *msg) {
    c[0]=msg[1]; c[1]=f; c[2]=g15E7[3]; c[3]=g15E7[4]; c[4]=r(b+0x74); c[5]=r(b+0x5C); c[6]=r(b+0x140); c[7]=r(b+0x168);
    c[8]=r(b+0x68); c[9]=r(b+0x6C); c[10]=static_cast<uint32_t>(g15E8Now()/1000000ULL); c[11]=c[12]=c[13]=c[14]=0; c[15]=0xFE;
    c[16]=c[17]=0; c[18]=r(b+0x38);
-   {const uint32_t nowMs=c[10], dv=nowMs-g15M3oVigLastMs; c[19]=(r(0x20E4)&0xFFFF)|((g15M3oVigLastMs?(dv<0xFFFF?dv:0xFFFF):0xFFFF)<<16);}
+   {const uint32_t nowMs=c[10], dv=nowMs-g15M3oVigLastMs; c[19]=(r(0x20E4)&0xFF)|((r(0x2580)&0xFF)<<8)|((g15M3oVigLastMs?(dv<0xFFFF?dv:0xFFFF):0xFFFF)<<16);}
    g15E8CatLog[8*20]=ck+1;
    if(f&1)*reinterpret_cast<volatile uint32_t *>(m+0xCEC4)=f&~1U;
   }
