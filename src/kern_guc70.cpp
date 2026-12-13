@@ -4252,17 +4252,31 @@ static uint64_t g15RelDummy(void *pt,const uint64_t *r,uint64_t a) {g15RelPut(3,
 // slot, enviado (em+0xFC), ms esperados (0xFFFF = estourou), 4 retornos? (1o retorno baixo).
 static mach_vm_address_t g15RfOrg {};
 static bool g15RfWait() {static int v=-1;if(v<0)v=(g15M3oOn() && !checkKernelArgument("-xeguc-norelwait"))?1:0;return v==1;}
+// v17 (12/12): o evento do mapa (+0x38) vem sempre vazio (v16: 100 %); quem conta e o do recurso. IOAccelMemoryMap
+// +0xa0 = lista de IOAccelResource2* (+0xb0 = quantos, add_resource 0x528bc); IOAccelResource2 +0x38 = 4 eventos de
+// 8 pares (testAllEvents 0x2691e, passo 0x40). Junta os pares do mapa e dos recursos, conta os pendentes e, no modo 3,
+// espera ate 2 s todos chegarem.
+static bool g15KPtr(uint64_t p){return p>=0xFFFFFF8000000000ULL && !(p&7);}
 static uint64_t g15RelFree(void *map) {
  ++g15RfSt[0];
  auto accel=g15E7Accel; auto em=accel?*reinterpret_cast<uint8_t *const *>(accel+0x380):nullptr;
- auto ev=reinterpret_cast<volatile uint64_t *>(reinterpret_cast<uint8_t *>(map)+0x38);
- uint32_t np=0,npend=0,fi=0xFF;
- for(int i=0;i<8;++i){const int32_t idx=static_cast<int32_t>(ev[i]&0xFFFFFFFFU); if(idx>=0 && idx<64){if(!np)fi=static_cast<uint32_t>(idx); ++np;}}
- if(!np)++g15RfSt[7];   // v16: evento vazio (o recurso nunca entrou num envio, para o kernel)
- if(em) {
+ auto mb=reinterpret_cast<uint8_t *>(map);
+ uint64_t prs[40]; uint32_t npr=0;
+ auto take=[&](const volatile uint64_t *ev){for(int i=0;i<8 && npr<40;++i){const uint64_t pr=ev[i]; const int32_t idx=static_cast<int32_t>(pr&0xFFFFFFFFU); if(idx>=0 && idx<64)prs[npr++]=pr;}};
+ take(reinterpret_cast<volatile uint64_t *>(mb+0x38));
+ const uint64_t rn=*reinterpret_cast<volatile uint64_t *>(mb+0xb0), ra=*reinterpret_cast<volatile uint64_t *>(mb+0xa0);
+ uint32_t nres=0;
+ if(rn && rn<=16 && g15KPtr(ra)) for(uint64_t i=0;i<rn && i<4;++i) {
+  const uint64_t res=reinterpret_cast<const volatile uint64_t *>(ra)[i]; if(!g15KPtr(res))continue;
+  const uint64_t evp=*reinterpret_cast<const volatile uint64_t *>(res+0x38); if(!g15KPtr(evp))continue;
+  ++nres; for(int k=0;k<4;++k)take(reinterpret_cast<const volatile uint64_t *>(evp+k*0x40));
+ }
+ uint32_t npend=0,fi=npr?static_cast<uint32_t>(prs[0]&0xFF):0xFF;
+ if(!npr)++g15RfSt[7];   // v16/v17: sem nenhum par (nem no mapa nem nos recursos)
+ if(em && npr) {
   auto slots=*reinterpret_cast<volatile uint32_t *volatile **>(em+0x28);
-  for(int i=0;slots && i<8;++i) {
-   const uint64_t pr=ev[i]; const int32_t idx=static_cast<int32_t>(pr&0xFFFFFFFFU); if(idx<0 || idx>=64)continue;
+  for(uint32_t i=0;slots && i<npr;++i) {
+   const uint64_t pr=prs[i]; const int32_t idx=static_cast<int32_t>(pr&0xFFFFFFFFU);
    volatile uint32_t *slot=slots[idx]; if(!slot)continue;
    const uint32_t want=static_cast<uint32_t>(pr>>32);
    g15Clf(reinterpret_cast<volatile uint8_t *>(slot)); __asm__ volatile("mfence":::"memory");
@@ -4285,7 +4299,9 @@ static uint64_t g15RelFree(void *map) {
    }
   }
  }
- g15RfInfo=0x80000000U|np|(npend<<8)|(fi<<16); g15RfThr=reinterpret_cast<void *>(current_thread());
+ // marca: bit 31 | 7:0 pares | 15:8 pendentes | 23:16 1o indice | 27:24 recursos lidos
+ g15RfInfo=0x80000000U|(npr<255?npr:255)|((npend<255?npend:255)<<8)|(fi<<16)|((nres&0xF)<<24);
+ g15RfThr=reinterpret_cast<void *>(current_thread());
  const uint64_t rv=FunctionCast(g15RelFree,g15RfOrg)(map);
  g15RfThr=nullptr;
  return rv;
