@@ -4688,6 +4688,31 @@ static uint64_t g15G70WillSleep(void *acc) {
  ++g15E8[40]; if(g15HangMmio)g15E8[41]=*reinterpret_cast<volatile uint32_t *>(g15HangMmio+0xC000); g15E8[42]=g15E3Seen[0];
  return reinterpret_cast<uint64_t (*)(void *)>(g15G70OrgWill)(acc);
 }
+// v23 (13/12, XeGuC#3): no modo 3 o IGGuC::systemDidWake (chamado pelo IntelAccelerator::systemDidWake) le o 0xC000 e,
+// se os bits 31:30 nao derem 0x80000000 (firmware rodando), chama o IGGuC::loadBinary(true) da Apple, que so sabe
+// carregar o firmware dela: panic "Failed to load graphics firmware binary, STATUS = 0x830000EC" quando o repouso reseta
+// a GT (S0ixStandby, S0i2.0). Gancho no proprio IGGuC::systemDidWake (o IntelAccelerator::systemDidWake ja acordou o
+// IGInterruptBridge antes dele; o loadBinary e enganchado pelo WEX e nao aceita outra rota). Antes do original: se o GuC 70 nao estiver READY (confirmado com forcewake), faz a
+// recuperacao completa ja (recarga do GuC 70 + re-registro dos contextos, a mesma da etapa 7). Com o GuC de volta o
+// 0xC000 fica 0x8xxxF0EC e a Apple pula o loadBinary e segue (IGScheduler/IGInterruptBridge::systemDidWake, 0xC180,
+// mensagem de acordar). G15M3WakeFix: 0 despertares, 1 recargas antes da Apple, 2 c000 ao acordar, 3 c000 depois.
+// -xeguc-no-wakefix desliga.
+static uint32_t g15WakeFix[4] {};
+static void g15M3WakePre() {
+ if(!g15M3oOn() || !g15Guc70E4 || !g15HangMmio || !g15E4Lock || checkKernelArgument("-xeguc-no-wakefix"))return;
+ ++g15WakeFix[0];
+ const uint32_t c=g15GsConfirm(*reinterpret_cast<volatile uint32_t *>(g15HangMmio+0xC000),false); g15WakeFix[2]=c;
+ if(((c>>8)&0xFF)!=0xF0) {
+  ++g15WakeFix[1]; g15E7Dead=1; __atomic_or_fetch(&g15E7Want,0x10U,__ATOMIC_RELAXED); g15E7Trig=7;
+  g15E7Fire(nullptr,nullptr);   // sincrono: so volta com o GuC 70 recarregado (ou panic, como na etapa 7)
+  g15WakeFix[3]=*reinterpret_cast<volatile uint32_t *>(g15HangMmio+0xC000);
+ }
+ IORegistryEntry::getRegistryRoot()->setProperty("G15M3WakeFix",g15WakeFix,sizeof(g15WakeFix));
+}
+static mach_vm_address_t g15M3oWakeOrg {};
+static void g15M3oDidWake(void *igguc) {   // v23: IGGuC::systemDidWake (depois do IGInterruptBridge::systemDidWake)
+ g15M3WakePre(); reinterpret_cast<void (*)(void *)>(g15M3oWakeOrg)(igguc);
+}
 static uint64_t g15G70DidWake(void *acc) {
  const uint64_t r=reinterpret_cast<uint64_t (*)(void *)>(g15G70OrgWake)(acc);
  g15E8OnWake(); return r;
@@ -5358,7 +5383,8 @@ __attribute__((noinline)) static void g15Sched4Diag(KernelPatcher &patcher,size_
    {"__ZN5IGGuC20sendHostToGucMessageEPK18IGHostToGucMessagejU13block_pointerFvvE",g15M3oSend},
    {"__ZN5IGGuC15canLoadFirmwareEP22IOGraphicsAccelerator2",g15M3oCanLoad},
    {"__ZN5IGGuC4pushEP17IGHardwareContextjjbb",g15M3oPush},   // etapa 2
-   {"__ZN5IGGuC24cleanupSharedPrivateDataEP17IGHardwareContext",g15M3oCleanup}};
+   {"__ZN5IGGuC24cleanupSharedPrivateDataEP17IGHardwareContext",g15M3oCleanup},
+   {"__ZN5IGGuC13systemDidWakeEv",g15M3oDidWake,g15M3oWakeOrg}};   // v23
   const bool ok=g15M3oWith && patcher.routeMultiple(index,rq,arrsize(rq),address,size);patcher.clearError();
   IORegistryEntry::getRegistryRoot()->setProperty("G15M3OficialPatch",ok?"Ready":"Failed");
  }   // base real do AppleIntelTGLGraphics (vigia: deslocamento do kASLR)

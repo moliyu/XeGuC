@@ -5,6 +5,15 @@ each one is checked byte for byte before it is used.
 
 ## [Unreleased]
 
+## [Unreleased] (0.2.0-beta.3)
+
+### Fixed
+- Scheduler 3: wake from a sleep state that resets the GT (S0ixStandby / S0i2.0) panicked in `IGGuC::loadBinary`
+  ("Failed to load graphics firmware binary, STATUS = 0x830000EC"; #3, thanks @wh41ev3r). `IGGuC::systemDidWake` now
+  goes through XeGuC first: if GuC 70 is not READY it is reloaded and the contexts re-registered before Apple's code
+  runs, so Apple skips its own `loadBinary` and the rest of its wake path (scheduler, interrupt bridge, wake message)
+  still runs. `G15M3WakeFix` = wakes, reloads, C000 on wake, C000 after; `-xeguc-no-wakefix` disables it.
+
 ## [0.2.0-beta.2] - 2026-12-13
 
 Same reference system. Tested on scheduler 3 with the WhateverXe Graphics G15 layer (`g15` branch, compute SBA fixes):
