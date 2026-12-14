@@ -12,7 +12,16 @@ each one is checked byte for byte before it is used.
   ("Failed to load graphics firmware binary, STATUS = 0x830000EC"; #3, thanks @wh41ev3r). `IGGuC::systemDidWake` now
   goes through XeGuC first: if GuC 70 is not READY it is reloaded and the contexts re-registered before Apple's code
   runs, so Apple skips its own `loadBinary` and the rest of its wake path (scheduler, interrupt bridge, wake message)
-  still runs. `G15M3WakeFix` = wakes, reloads, C000 on wake, C000 after; `-xeguc-no-wakefix` disables it.
+  still runs. `-xeguc-no-wakefix` disables it.
+- The wake reload is no longer counted by the recovery brake (10 recoveries in 60 s) and does not ban tasks, and it
+  retries twice (100 ms apart) before panicking, since the GT may still be coming up.
+
+### Changed
+- Scheduler 3: before sleep, after Apple's `systemWillSleep`, XeGuC suspends GuC 70 like i915's `intel_guc_suspend`
+  (MMIO `CLIENT_SOFT_RESET`), and reloads it on wake. The GPU no longer sleeps with GuC 70 mid-switch, and the reload
+  path from #3 runs on every sleep. `-xeguc-no-sleepfix` disables it.
+- `G15M3WakeFix`: wakes, reloads, C000 on wake, C000 after, extra reload attempts, sleeps, GuC suspends, last
+  suspend response, sleeps without a READY GuC.
 
 ## [0.2.0-beta.2] - 2026-12-13
 

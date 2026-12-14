@@ -288,6 +288,12 @@ static void g15E7Fire(thread_call_param_t,thread_call_param_t);
 static bool g15E7ResetEngine(void *,void *);
 static void (*g15E7BeginReset)(void *) {}, (*g15E7EndReset)(void *) {};
 static volatile uint32_t g15E7Trig {};
+static volatile uint32_t g15E7WakeRun {};   // v23b: recarga pedida pelo despertar (fora do freio, com novas tentativas)
+// G15M3WakeFix (v23/v23b): 0 despertares, 1 recargas antes da Apple, 2 c000 ao acordar, 3 c000 depois, 4 tentativas
+// extras da recarga, 5 repousos, 6 suspensoes do GuC (CLIENT_SOFT_RESET aceito), 7 ultima resposta, 8 repousos sem
+// GuC READY (sem suspensao)
+static uint32_t g15WakeFix[9] {};
+static volatile uint32_t g15WakeForce {};   // v23b: GuC suspenso no repouso -> recarga obrigatoria ao acordar
 static bool g15E7HangPanic() {static int v=-1;if(v<0)v=checkKernelArgument("-wex-g15-guc70-hangpanic")?1:0;return v;}
 // Etapa 8 (docs/GUC70-PLANO.md, "Etapa 8 — correcao dos hangs de 29-30/11"), modelo do TDR do Windows / ban do i915:
 //  - contexto que sai (free/PreFree) com trabalho pendente: os stamps dele nunca chegariam (processo morto) e quem espera
@@ -4684,9 +4690,31 @@ static void g15E8OnWake() {
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70E8",g15E8,sizeof(g15E8));IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70V8",g15V8C,sizeof(g15V8C));
 }
 static mach_vm_address_t g15G70OrgWill {}, g15G70OrgWake {};
+// v23b (13/12): como o intel_guc_suspend do i915: depois do systemWillSleep da Apple (GPU ja parada), H2G por MMIO
+// CLIENT_SOFT_RESET (0x5507): o GuC 70 desmonta os CTBs e para de agendar, e a GPU entra no repouso sem contexto no meio
+// de uma troca. Ao acordar a recarga e obrigatoria (g15WakeForce), a mesma do GuC zerado (v23): o caminho da XeGuC#3
+// passa a rodar em todo repouso. So no modo 3; -xeguc-no-sleepfix desliga.
+static void g15M3SleepPost() {
+ if(!g15M3oOn() || !g15Guc70E4 || !g15HangMmio || !g15E4Lock || checkKernelArgument("-xeguc-no-sleepfix"))return;
+ ++g15WakeFix[5];
+ IOLockLock(g15E4Lock);
+ const uint32_t c=g15GsConfirm(*reinterpret_cast<volatile uint32_t *>(g15HangMmio+0xC000),false);
+ if(((c>>8)&0xFF)==0xF0) {
+  auto m=g15HangMmio; uint32_t fw=0,us=0;
+  *reinterpret_cast<volatile uint32_t *>(m+0xA188)=0x08000800U;   // forcewake GT, bit 11 (o do envio MMIO)
+  for(int i=0;i<1000 && !((fw=*reinterpret_cast<volatile uint32_t *>(m+0x130044))&0x800U);++i)IODelay(10);
+  const uint32_t q[1] {0x5507};
+  const uint32_t h=g15GucMmioSend(q,1,us); g15WakeFix[7]=h;
+  *reinterpret_cast<volatile uint32_t *>(m+0xA188)=0x08000000U;
+  if((h>>28)==0xF){++g15WakeFix[6]; g15WakeForce=1;}
+ } else ++g15WakeFix[8];
+ IOLockUnlock(g15E4Lock);
+ IORegistryEntry::getRegistryRoot()->setProperty("G15M3WakeFix",g15WakeFix,sizeof(g15WakeFix));
+}
 static uint64_t g15G70WillSleep(void *acc) {
  ++g15E8[40]; if(g15HangMmio)g15E8[41]=*reinterpret_cast<volatile uint32_t *>(g15HangMmio+0xC000); g15E8[42]=g15E3Seen[0];
- return reinterpret_cast<uint64_t (*)(void *)>(g15G70OrgWill)(acc);
+ const uint64_t r=reinterpret_cast<uint64_t (*)(void *)>(g15G70OrgWill)(acc);
+ g15M3SleepPost(); return r;
 }
 // v23 (13/12, XeGuC#3): no modo 3 o IGGuC::systemDidWake (chamado pelo IntelAccelerator::systemDidWake) le o 0xC000 e,
 // se os bits 31:30 nao derem 0x80000000 (firmware rodando), chama o IGGuC::loadBinary(true) da Apple, que so sabe
@@ -4697,14 +4725,15 @@ static uint64_t g15G70WillSleep(void *acc) {
 // 0xC000 fica 0x8xxxF0EC e a Apple pula o loadBinary e segue (IGScheduler/IGInterruptBridge::systemDidWake, 0xC180,
 // mensagem de acordar). G15M3WakeFix: 0 despertares, 1 recargas antes da Apple, 2 c000 ao acordar, 3 c000 depois.
 // -xeguc-no-wakefix desliga.
-static uint32_t g15WakeFix[4] {};
 static void g15M3WakePre() {
  if(!g15M3oOn() || !g15Guc70E4 || !g15HangMmio || !g15E4Lock || checkKernelArgument("-xeguc-no-wakefix"))return;
  ++g15WakeFix[0];
  const uint32_t c=g15GsConfirm(*reinterpret_cast<volatile uint32_t *>(g15HangMmio+0xC000),false); g15WakeFix[2]=c;
- if(((c>>8)&0xFF)!=0xF0) {
+ if(((c>>8)&0xFF)!=0xF0 || __atomic_exchange_n(&g15WakeForce,0,__ATOMIC_RELAXED)) {
   ++g15WakeFix[1]; g15E7Dead=1; __atomic_or_fetch(&g15E7Want,0x10U,__ATOMIC_RELAXED); g15E7Trig=7;
+  g15E7WakeRun=1;
   g15E7Fire(nullptr,nullptr);   // sincrono: so volta com o GuC 70 recarregado (ou panic, como na etapa 7)
+  g15E7WakeRun=0;
   g15WakeFix[3]=*reinterpret_cast<volatile uint32_t *>(g15HangMmio+0xC000);
  }
  IORegistryEntry::getRegistryRoot()->setProperty("G15M3WakeFix",g15WakeFix,sizeof(g15WakeFix));
@@ -4854,10 +4883,11 @@ static void g15E7Fire(thread_call_param_t,thread_call_param_t) {
  }
  if(full) {
   static uint64_t hist[10] {}; static uint32_t hi=0;   // 7b v2: freio de 6 para 10 em 60 s
-  bool brake=hist[hi%10] && now-hist[hi%10]<60000000000ULL && !checkKernelArgument("-wex-g15-guc70-semlaco");
+  const bool wake=g15E7WakeRun!=0;   // v23b: a recarga do despertar nao e trava; nao conta no freio nem bane tarefas
+  bool brake=!wake && hist[hi%10] && now-hist[hi%10]<60000000000ULL && !checkKernelArgument("-wex-g15-guc70-semlaco");
   // etapa 8: tarefa culpada em 3 recuperacoes em 60 s -> banida (TDR); no freio, a mais culpada (1+) e banida e o freio
   // recomeca; o 3o resgate em 5 min (nao converge) ou nenhum culpado banivel = panic como antes
-  if(!g15E8Off()) {
+  if(!wake && !g15E8Off()) {
    G15E8Task *c=g15E8Pick(now,brake?1:3);
    if(c && g15E8BanTask(*c,now) && brake) {
     static uint64_t resc[3] {}; static uint32_t ri=0;
@@ -4867,10 +4897,13 @@ static void g15E7Fire(thread_call_param_t,thread_call_param_t) {
   }
   if(brake)
    g15E4Panic("etapa 7: recuperacao em laco (10 em 60 s; gatilho, c000, culpados limpos)",g15E7Trig,g15E7[12],g15E7[15]);
-  hist[hi++%10]=now;
+  if(!wake)hist[hi++%10]=now;
   g15E7[24]=g15E7Trig; __atomic_exchange_n(&g15E7RstN,0,__ATOMIC_RELAXED);
   catDone=g15E7CatN;
-  if(!g15E7Full())g15E4Panic("etapa 7: recarga do GuC falhou (c000, GDRST us, MODE_IDLE faltando)",g15E7[12],g15E7[23],g15E7[29]);
+  bool okf=g15E7Full();
+  // v23b: no despertar a GT pode ainda estar terminando de subir: mais 2 tentativas com 100 ms antes do panic
+  for(uint32_t t=0;!okf && wake && t<2;++t){IOSleep(100);++g15WakeFix[4];okf=g15E7Full();}
+  if(!okf)g15E4Panic("etapa 7: recarga do GuC falhou (c000, GDRST us, MODE_IDLE faltando)",g15E7[12],g15E7[23],g15E7[29]);
  }
  g15E7Trig=0; g15E7Busy=0;
  IOLockUnlock(g15E4Lock);
