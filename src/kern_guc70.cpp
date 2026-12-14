@@ -19,6 +19,7 @@
 #include "kern_guc70.hpp"
 #include "kern_v8h_fast.hpp"
 #include "kern_e7_recovery_policy.hpp"
+#include "kern_m3_lite_restore_policy.hpp"
 
 #define kextIntelTGL xegucTgl
 // Defaults (no boot-args needed). These old fork names are treated as set; each has an off switch:
@@ -911,9 +912,18 @@ static uint64_t g15E3Action(void *,const uint32_t *a,uint32_t n,int,uint32_t *re
 // lrc_descriptor | CTX_DESC_FORCE_RESTORE e guc_lrc_desc_v70 usa ce->lrc.lrca). Sem lite restore: o vol14 do TGL tem trava do CS
 // na transicao ativo->ocioso com lite restore pendente + preempcao para outro contexto. -wex-g15-guc70-nofr tira.
 static int g15ForceRestore=-1; static uint32_t g15FrN=0;
+static inline bool g15ForceRestoreOn() {
+ if(g15ForceRestore<0)g15ForceRestore=XEGUCM3LiteVigia::resolveForceRestoreEnabled(checkKernelArgument("-wex-g15-guc70-nofr"))?1:0;
+ return g15ForceRestore!=0;
+}
+static int g15LiteRestore=-1;
+static inline bool g15LiteRestoreOn() {
+ if(g15LiteRestore<0)g15LiteRestore=XEGUCM3LiteVigia::resolveLiteRestoreEnabled(
+  g15ForceRestoreOn(),checkKernelArgument("-wex-g15-guc70-nolite"),checkKernelArgument("-wex-g15-guc70-lite"))?1:0;
+ return g15LiteRestore!=0;
+}
 static inline uint32_t g15HwLrca(uint32_t d0) {
- if(g15ForceRestore<0)g15ForceRestore=checkKernelArgument("-wex-g15-guc70-nofr")?0:1;
- if(!g15ForceRestore)return d0;
+ if(!g15ForceRestoreOn())return d0;
  __atomic_add_fetch(&g15FrN,1,__ATOMIC_RELAXED); return d0|4U;
 }
 // 1o submitWorkItem(this, ukId, SGfxContextDescriptor&, IGHwCsType, r8, r9, tail): descritor dw0 = LRCA GGTT | flags
@@ -1451,9 +1461,13 @@ static void g15SbaFix(const G15E4Ctx *e,uint32_t from,uint32_t to) {
 // g15FinN: 0 envios checados, 1 esperaram, 2 estouraram 500 us, 3 maior espera (us), 4 soma (us).
 static int g15FinOn=-1; static uint32_t g15FinN[6] {};
 static void g15FinWait(const G15E4Ctx *e) {
- // v13 (12/12): no modo 3 a espera vem ligada (v12 + -xeguc-finwait: travas da vigia 1,5/min -> 0,12/min, 2858 envios
- // com o proprio contexto fechando em 25 min); -xeguc-modo3-nofinwait desliga. Limite 1 ms -> 2 ms no modo 3 (5 estouros).
- if(g15FinOn<0)g15FinOn=g15M3oOn()?(checkKernelArgument("-xeguc-modo3-nofinwait")?0:1):(xgArg("-wex-g15-guc70-nofinwait")?0:1);
+ // Only needed by default in Scheduler 3 when both FORCE_RESTORE and ENABLE_LITE_RESTORE are forced simultaneously;
+ // with mutually exclusive i915 (FORCE_RESTORE=1, LITE=0) or xe (FORCE_RESTORE=0, LITE=1) flags, skip the 2 ms lock spin
+ // unless explicitly opted in via -xeguc-finwait.
+ if(g15FinOn<0)g15FinOn=XEGUCM3LiteVigia::resolveFinWaitEnabled(
+  g15M3oOn(),g15ForceRestoreOn(),g15LiteRestoreOn(),
+  checkKernelArgument("-xeguc-modo3-nofinwait"),checkKernelArgument("-xeguc-finwait"),
+  xgArg("-wex-g15-guc70-nofinwait"))?1:0;
  if(!g15FinOn || e->cls!=0)return;
  auto m=g15HangMmio; if(!m)return;
  auto r=[&](uint32_t o){return *reinterpret_cast<volatile uint32_t *>(m+o);};
@@ -1898,7 +1912,6 @@ static uint64_t g15E4Submit(void *,uint32_t uk,const uint32_t *desc,uint32_t cs,
  g15PselFix(e,v8from,tail);    // v8h26
  g15ArbFix(e,v8from,tail);     // v8h31 (depois do Psel: ele procura o NOOP de alinhamento)
  g15SbaFix(e,v8from,tail);     // v8h35 (Wa_1607854226 no batch de midia do VADriver)
- g15FinWait(e);                // v8h37: o motor nao pode estar fechando outro contexto
  g15ClfCtx(e,lrc,lsz,false,v8from,tail);   // v8h27: trecho novo do anel
  if(g15SLOn())g15SLSubmit(e,v8from,tail,gc);   // v8d
  // v8h: espera de serializacao ainda nao satisfeita (ou contexto ja retido) -> o trecho fica no host: o tail nao vai a LRC
@@ -1907,6 +1920,8 @@ static uint64_t g15E4Submit(void *,uint32_t uk,const uint32_t *desc,uint32_t cs,
   g15V8hPump();
   if(g15V8hTry(e,v8from,tail)){g15Trace(2,e->id|(static_cast<uint32_t>(e->cls)<<20),v8from,tail);IOLockUnlock(g15E4Lock);return 1;}
  }
+ // Only check g15FinWait on actual GuC submissions (not held/banned/dead) and before updating lrc[RING_TAIL].
+ if(!g15E7Dead && !(g15E8BanN && g15E8IsBanned(e)))g15FinWait(e);
  lrc[0x101C/4]=tail; g15Clf(lrc+0x101C/4); __asm__ volatile("mfence":::"memory");
  // Etapa 8: tarefa banida -> o trabalho e descartado aqui (head = tail) e o stamp concluido; nada vai ao GuC
  if(g15E8BanN && g15E8IsBanned(e)) {
@@ -2961,10 +2976,10 @@ static void g15Ads70Build(void *guc,volatile uint8_t *mmio) {
  // resposta" -> padrao volta ao do Linux; -wex-g15-guc70-wawin liga o valor do Windows.
  if(checkKernelArgument("-wex-g15-guc70-wawin"))prm[1]=0x00045840U;
  if(checkKernelArgument("-wex-g15-gucwa-off"))prm[1]=0;
- // v8h28 (03/12): FEATURE como o Xe (guc_ctl_feature_flags) e o driver Intel do Windows nesta maquina (SOFT_SCRATCH_3 =
- // 0x0100003E): ENABLE_LITE_RESTORE (bit 4; o Xe liga sempre) e DISABLE_MULTI_QUEUE (bit 24; o Xe liga no GuC < 70.66, o
- // nosso e 70.49.5). Sem SLPC (governador proprio). -wex-g15-guc70-nolite / -wex-g15-guc70-multiq desligam cada um.
- prm[2]=(checkKernelArgument("-wex-g15-guc70-nolite")?0U:(1U<<4))|(checkKernelArgument("-wex-g15-guc70-multiq")?0U:(1U<<24));
+ // GUC_CTL_FEATURE: keep GUC_CTL_ENABLE_LITE_RESTORE (bit 4) mutually exclusive with CTX_DESC_FORCE_RESTORE (bit 2):
+ // default matches Linux i915 (FORCE_RESTORE=1, LITE_RESTORE=0); -wex-g15-guc70-nofr matches Linux xe (FORCE_RESTORE=0, LITE_RESTORE=1).
+ // Explicit overrides: -wex-g15-guc70-nolite / -wex-g15-guc70-lite; -wex-g15-guc70-multiq clears DISABLE_MULTI_QUEUE (bit 24).
+ prm[2]=(g15LiteRestoreOn()?(1U<<4):0U)|(checkKernelArgument("-wex-g15-guc70-multiq")?0U:(1U<<24));
  if(g15Slpc())prm[2]|=1U<<2;                                    // SLPC (04/12): GUC_CTL_ENABLE_SLPC, como o Windows
  prm[3]=0;                                                      // DEBUG: verbosidade baixa, log ligado
  prm[4]=(base>>12)<<1;                                          // ADS
@@ -3687,10 +3702,19 @@ static bool g15V8hTry(G15E4Ctx *e,uint32_t from,uint32_t tail) {
  return false;
 }
 static void g15V8hGo(G15E4Ctx *e,uint32_t t,uint64_t held) {
- auto lrc=e->cpu; lrc[0x101C/4]=t; g15Clf(lrc+0x101C/4); __asm__ volatile("mfence":::"memory");
- if(g15SLOn())g15SLAdd(21,0xFF,e->cls,t,e->id,e->pid,static_cast<uint32_t>(held/1000000ULL));
- g15Trace(3,e->id|(static_cast<uint32_t>(e->cls)<<20),t,0);   // v8h38
- if(!g15E7Dead && g15E7Alive(e)){g15FinWait(e); if(g15M3oOn())g15M3oWake(true); g15E4Run(e,t); if(g15M3oOn())g15M3oWake(false);}   // v8: modo 3 acorda como a Apple   // v8h37c: a soltura tambem espera o fechamento
+ if(!g15E7Dead && g15E7Alive(e)) {
+  if(g15M3oOn())g15M3oWake(true);
+  g15FinWait(e);
+  auto lrc=e->cpu; lrc[0x101C/4]=t; g15Clf(lrc+0x101C/4); __asm__ volatile("mfence":::"memory");
+  if(g15SLOn())g15SLAdd(21,0xFF,e->cls,t,e->id,e->pid,static_cast<uint32_t>(held/1000000ULL));
+  g15Trace(3,e->id|(static_cast<uint32_t>(e->cls)<<20),t,0);   // v8h38
+  g15E4Run(e,t);
+  if(g15M3oOn())g15M3oWake(false);
+ } else {
+  auto lrc=e->cpu; lrc[0x101C/4]=t; g15Clf(lrc+0x101C/4); __asm__ volatile("mfence":::"memory");
+  if(g15SLOn())g15SLAdd(21,0xFF,e->cls,t,e->id,e->pid,static_cast<uint32_t>(held/1000000ULL));
+  g15Trace(3,e->id|(static_cast<uint32_t>(e->cls)<<20),t,0);   // v8h38
+ }
 }
 static void g15V8hReleaseAll() {   // sob g15E4Lock
  if(g15M3On()){g15M3Shot(); g15M3FlyClear();}   // modo 3: foto da fila (v2) e recuperacao/recarga zera os em voo
@@ -4988,58 +5012,84 @@ static void g15M3oSonda(uint32_t k) {
 // 5 andaram na volta seguinte, 6 ultimo id, 7 ultima classe, 8 forcewake sem ack
 static thread_call_t g15M3oVigCall {};
 static uint32_t g15M3oVig[9] {};
-static uint32_t g15M3oVigRs[4] {}, g15M3oVigHd[4] {}, g15M3oVigN[4] {};
+static XEGUCM3LiteVigia::VigEngineState g15M3oVigSt[4] {};
+static uint64_t g15M3oVigLastPubNs {};
 static uint16_t g15M3oVigKid[16] {}; static uint32_t g15M3oVigKhd[16] {}, g15M3oVigKn {};
 static void g15M3oVigFire(thread_call_param_t,thread_call_param_t) {
+ uint32_t nextMs=XEGUCM3LiteVigia::kVigIdlePeriodMs;
  auto m=g15HangMmio;
  if(m && !g15E7Dead && g15E4Lock && g15Guc70E4) {
   auto r=[&](uint32_t a){return *reinterpret_cast<volatile uint32_t *>(m+a);};
   auto w=[&](uint32_t a,uint32_t v){*reinterpret_cast<volatile uint32_t *>(m+a)=v;};
   ++g15M3oVig[0];
-  static const uint32_t fr[4] {0xA188,0xA278,0xA540,0xA560}, fa[4] {0x130044,0xD84,0xD50,0xD70};
-  constexpr uint32_t fb=0x2000U;   // bit 13 (mapa-donos: 0 framebuffer, 5 rps, 7 semkick, 10 panic, 11, 12 slpc)
-  for(auto f:fr)w(f,(fb<<16)|fb);
-  bool ack=false; for(int i=0;i<300 && !ack;++i){ack=true; for(auto a:fa)if(!(r(a)&fb)){ack=false;break;} if(!ack)IODelay(10);}
-  if(!ack)++g15M3oVig[8];
-  // andou desde o chute anterior?
-  if(g15M3oVigKn) {
-   IOLockLock(g15E4Lock);
-   for(uint32_t j=0;j<g15M3oVigKn;++j)for(uint32_t i=0;i<g15E4TabN;++i){auto &c=g15E4Tab[i];
-    if(c.st && c.cpu && c.id==g15M3oVigKid[j]){g15E7Flush(c.cpu+0x1000/4,0x40); if((c.cpu[0x1014/4]&0x1FFFFC)!=g15M3oVigKhd[j])++g15M3oVig[5]; break;}}
-   g15M3oVigKn=0; IOLockUnlock(g15E4Lock);
-  }
   static const uint32_t eb[4] {0x2000,0x22000,0x1C0000,0x1C8000};
   static const uint8_t cls[4] {0,3,1,2};
-  for(uint32_t q=0;q<4 && ack;++q) {
-   const uint32_t b=eb[q], rs=r(b+0x38), h=r(b+0x34)&0x1FFFFC, t=r(b+0x30)&0x1FFFF8, mi=r(b+0x9C);
-   // MI_MODE bit 9 = MODE_IDLE (o i915 usa para "motor ocioso"): com head = tail o motor ainda pode estar num batch longo
-   const bool parado=(h==t) && (mi&0x200U) && rs==g15M3oVigRs[q] && h==g15M3oVigHd[q];
-   g15M3oVigRs[q]=rs; g15M3oVigHd[q]=h;
-   if(!parado){g15M3oVigN[q]=0; continue;}
-   IOLockLock(g15E4Lock);
-   uint16_t id[8]; uint32_t hd[8], n=0;
-   for(uint32_t i=0;i<g15E4TabN && n<8;++i){auto &c=g15E4Tab[i]; if(c.st!=3 || c.cls!=cls[q] || !c.cpu || !g15E7Alive(&c))continue;
-    g15E7Flush(c.cpu+0x1000/4,0x40); const uint32_t ch=c.cpu[0x1014/4]&0x1FFFFC, ct=c.cpu[0x101C/4]&0x1FFFF8;
-    if(ch!=ct){id[n]=c.id; hd[n]=ch; ++n;}}
-   if(!n){g15M3oVigN[q]=0; IOLockUnlock(g15E4Lock); continue;}
-   if(++g15M3oVigN[q]<2){IOLockUnlock(g15E4Lock); continue;}   // 2 voltas seguidas (~500 ms) parado com pendente
-   g15M3oVigN[q]=0; ++g15M3oVig[1]; g15M3oVig[7]=cls[q];
-   for(uint32_t j=0;j<n;++j) {
-    g15E4Want(0x1002,id[j],0); {const uint32_t a[3] {0x1001,id[j],0}; g15E4Send(a,3);}
-    if(g15M3oWaitG2h(200))++g15M3oVig[3];
-    g15E4Want(0x1002,id[j],1); __atomic_add_fetch(&g15E5PendOn,1,__ATOMIC_RELAXED); {const uint32_t a[3] {0x1001,id[j],1}; g15E4Send(a,3);}
-    if(g15M3oWaitG2h(200))++g15M3oVig[4];
-    g15E4Want(0,0);
-    {const uint32_t a[2] {0x1000,id[j]}; g15E4Fast(a,2);}
-    ++g15M3oVig[2]; g15M3oVig[6]=id[j]; g15M3oVigLastMs=static_cast<uint32_t>(g15E8Now()/1000000ULL);
-    if(g15M3oVigKn<16){g15M3oVigKid[g15M3oVigKn]=id[j]; g15M3oVigKhd[g15M3oVigKn]=hd[j]; ++g15M3oVigKn;}
-   }
-   IOLockUnlock(g15E4Lock);
+
+  // Phase 1: Pure RAM scan under g15E4Lock (zero forcewake / zero MMIO when GPU is idle).
+  uint16_t pendId[4][8] {}; uint32_t pendHd[4][8] {}; uint32_t pendN[4] {};
+  uint32_t pendMask=0;
+  IOLockLock(g15E4Lock);
+  if(g15M3oVigKn) {
+   for(uint32_t j=0;j<g15M3oVigKn;++j)for(uint32_t i=0;i<g15E4TabN;++i){auto &c=g15E4Tab[i];
+    if(c.st && c.cpu && c.id==g15M3oVigKid[j]){g15E7Flush(c.cpu+0x1000/4,0x40); if((c.cpu[0x1014/4]&0x1FFFFC)!=g15M3oVigKhd[j])++g15M3oVig[5]; break;}}
+   g15M3oVigKn=0;
   }
-  for(auto f:fr)w(f,fb<<16);
-  static uint32_t pub {}; if(++pub%8==0)IORegistryEntry::getRegistryRoot()->setProperty("G15M3Vigia",g15M3oVig,sizeof(g15M3oVig));
+  for(uint32_t i=0;i<g15E4TabN;++i) {
+   auto &c=g15E4Tab[i];
+   if(c.st!=3 || !c.cpu || !g15E7Alive(&c))continue;
+   uint32_t q=4;
+   for(uint32_t k=0;k<4;++k)if(c.cls==cls[k]){q=k;break;}
+   if(q>=4 || pendN[q]>=8)continue;
+   g15E7Flush(c.cpu+0x1000/4,0x40);
+   const uint32_t ch=c.cpu[0x1014/4]&0x1FFFFC, ct=c.cpu[0x101C/4]&0x1FFFF8;
+   if(ch!=ct){pendId[q][pendN[q]]=c.id; pendHd[q][pendN[q]]=ch; ++pendN[q]; pendMask|=(1U<<q);}
+  }
+  IOLockUnlock(g15E4Lock);
+
+  bool anySuspect=false, kickedNow=false;
+  if(!pendMask) {
+   for(uint32_t q=0;q<4;++q)g15M3oVigSt[q].reset();
+  } else {
+   static const uint32_t fr[4] {0xA188,0xA278,0xA540,0xA560}, fa[4] {0x130044,0xD84,0xD50,0xD70};
+   constexpr uint32_t fb=0x2000U;   // bit 13 (mapa-donos: 0 framebuffer, 5 rps, 7 semkick, 10 panic, 11, 12 slpc)
+   for(auto f:fr)w(f,(fb<<16)|fb);
+   bool ack=false; for(int i=0;i<300 && !ack;++i){ack=true; for(auto a:fa)if(!(r(a)&fb)){ack=false;break;} if(!ack)IODelay(10);}
+   if(!ack)++g15M3oVig[8];
+   for(uint32_t q=0;q<4 && ack;++q) {
+    if(!(pendMask&(1U<<q))){g15M3oVigSt[q].reset(); continue;}
+    const uint32_t b=eb[q], rs=r(b+0x38), h=r(b+0x34), t=r(b+0x30), mi=r(b+0x9C);
+    const auto act=XEGUCM3LiteVigia::evaluateVigiaEngine(g15M3oVigSt[q],rs,h,t,mi,pendId[q],pendHd[q],pendN[q]);
+    if(act==XEGUCM3LiteVigia::VigAction::Suspect){anySuspect=true; continue;}
+    if(act!=XEGUCM3LiteVigia::VigAction::Kick)continue;
+    IOLockLock(g15E4Lock);
+    uint16_t id[8]; uint32_t hd[8], n=0;
+    for(uint32_t i=0;i<g15E4TabN && n<8;++i){auto &c=g15E4Tab[i]; if(c.st!=3 || c.cls!=cls[q] || !c.cpu || !g15E7Alive(&c))continue;
+     g15E7Flush(c.cpu+0x1000/4,0x40); const uint32_t ch=c.cpu[0x1014/4]&0x1FFFFC, ct=c.cpu[0x101C/4]&0x1FFFF8;
+     if(ch!=ct){id[n]=c.id; hd[n]=ch; ++n;}}
+    if(!n){IOLockUnlock(g15E4Lock); continue;}
+    ++g15M3oVig[1]; g15M3oVig[7]=cls[q]; kickedNow=true;
+    for(uint32_t j=0;j<n;++j) {
+     g15E4Want(0x1002,id[j],0); {const uint32_t a[3] {0x1001,id[j],0}; g15E4Send(a,3);}
+     if(g15M3oWaitG2h(200))++g15M3oVig[3];
+     g15E4Want(0x1002,id[j],1); __atomic_add_fetch(&g15E5PendOn,1,__ATOMIC_RELAXED); {const uint32_t a[3] {0x1001,id[j],1}; g15E4Send(a,3);}
+     if(g15M3oWaitG2h(200))++g15M3oVig[4];
+     g15E4Want(0,0);
+     {const uint32_t a[2] {0x1000,id[j]}; g15E4Fast(a,2);}
+     ++g15M3oVig[2]; g15M3oVig[6]=id[j]; g15M3oVigLastMs=static_cast<uint32_t>(g15E8Now()/1000000ULL);
+     if(g15M3oVigKn<16){g15M3oVigKid[g15M3oVigKn]=id[j]; g15M3oVigKhd[g15M3oVigKn]=hd[j]; ++g15M3oVigKn;}
+    }
+    IOLockUnlock(g15E4Lock);
+   }
+   for(auto f:fr)w(f,fb<<16);
+  }
+  nextMs=XEGUCM3LiteVigia::selectNextVigiaDelayMs(anySuspect,pendMask!=0);
+  const uint64_t nowNs=g15E8Now();
+  if(kickedNow || !g15M3oVigLastPubNs || (nowNs-g15M3oVigLastPubNs)>=2000000000ULL) {
+   g15M3oVigLastPubNs=nowNs;
+   IORegistryEntry::getRegistryRoot()->setProperty("G15M3Vigia",g15M3oVig,sizeof(g15M3oVig));
+  }
  }
- uint64_t dl; clock_interval_to_deadline(250,kMillisecondScale,&dl); thread_call_enter_delayed(g15M3oVigCall,dl);
+ uint64_t dl; clock_interval_to_deadline(nextMs,kMillisecondScale,&dl); thread_call_enter_delayed(g15M3oVigCall,dl);
 }
 static void g15M3oVigStart() {
  if(g15M3oVigCall || !g15M3oOn() || checkKernelArgument("-xeguc-modo3-novigia"))return;
