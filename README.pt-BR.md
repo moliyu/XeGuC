@@ -18,9 +18,9 @@ O driver da Apple tem dois escalonadores por firmware. O XeGuC roda os dois sobr
 | Ordem entre os apps | no host, antes de o trabalho chegar à GPU (como faz o firmware da própria Apple) | `MI_SEMAPHORE_WAIT` dentro do trabalho da GPU |
 | Computação pesada (Vision, Metal) | a interface continua fluida; dez Vision ao mesmo tempo, ou cinco + vídeo 4K + Prime Video: 0 CAT, 0 resets, 0 travas (com a camada G15 do Metal) | um Vision só deixa a máquina toda lenta |
 | Depois de um reset de motor do GuC | se recupera (recarrega o GuC e registra os contextos de novo) | se recupera (`gpuRestart`) |
-| Testado | 1 máquina, desde a 0.2.0 | várias máquinas, desde a 0.1.0 |
+| Testado | 3 máquinas desde a 0.2.0 (RPL-HX UHD, ADL-S UHD 770, TGL Iris Xe) | várias máquinas, desde a 0.1.0 |
 
-Comum aos dois: SLPC 300-1450 MHz, power gating de mídia, Metal, vídeo (Safari 4K, Chrome), repouso.
+Comum aos dois: SLPC 300-1450 MHz, power gating de mídia, Metal, vídeo (Safari 4K, Chrome), repouso. No escalonador 3, o GuC 70 é suspenso antes do repouso e recarregado ao acordar, inclusive quando o repouso reseta a GT (S0ixStandby).
 
 ## Requisitos
 
@@ -64,6 +64,8 @@ Só no escalonador 3:
 | `-xeguc-modo3-noslotflush` | leitura do slot de stamp sem `clflush` |
 | `wexg15gucpt=<us>` | prazo de preempção do GuC por contexto (padrão 5 s no escalonador 3, 640 ms no 4); com 640 ms os walkers longos do compute eram resetados |
 | `-xeguc-h2gstrict` | panic quando o GuC recusa um mode-set ou deregister de um contexto que ele não conhece mais depois de uma recuperação (padrão: conta e segue) |
+| `-xeguc-no-sleepfix` | escalonador 3: não suspende o GuC 70 antes do repouso (nem força a recarga ao acordar) |
+| `-xeguc-no-wakefix` | escalonador 3: não recarrega o GuC 70 antes do `IGGuC::systemDidWake` quando ele acorda sem GuC rodando |
 
 Só no escalonador 4:
 

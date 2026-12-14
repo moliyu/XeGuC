@@ -18,9 +18,9 @@ Apple's driver has two firmware schedulers. XeGuC runs both on GuC 70.
 | Ordering between apps | on the host, before the work reaches the GPU (as Apple's own firmware does) | `MI_SEMAPHORE_WAIT` inside the GPU work |
 | Heavy compute (Vision, Metal) | desktop stays fluid; ten Vision jobs at once, or five + 4K video + Prime Video: 0 CAT, 0 resets, 0 stalls (with the G15 Metal layer) | one Vision job slows the whole desktop |
 | After a GuC engine reset | recovers (GuC reload, contexts registered again) | recovers (`gpuRestart`) |
-| Tested | 1 machine, since 0.2.0 | several machines, since 0.1.0 |
+| Tested | 3 machines since 0.2.0 (RPL-HX UHD, ADL-S UHD 770, TGL Iris Xe) | several machines, since 0.1.0 |
 
-Common to both: SLPC 300-1450 MHz, media power gating, Metal, video (Safari 4K, Chrome), sleep and wake.
+Common to both: SLPC 300-1450 MHz, media power gating, Metal, video (Safari 4K, Chrome), sleep and wake. On scheduler 3, GuC 70 is suspended before sleep and reloaded on wake, also when the sleep resets the GT (S0ixStandby).
 
 ## Requirements
 
@@ -64,6 +64,8 @@ Scheduler 3 only:
 | `-xeguc-modo3-noslotflush` | stamp slot read without `clflush` |
 | `wexg15gucpt=<us>` | GuC preemption timeout per context (default 5 s on scheduler 3, 640 ms on 4); with 640 ms long compute walkers were reset |
 | `-xeguc-h2gstrict` | panic when the GuC refuses a mode-set or deregister for a context it no longer knows after a recovery (default: count and go on) |
+| `-xeguc-no-sleepfix` | scheduler 3: do not suspend GuC 70 before sleep (and do not force the reload on wake) |
+| `-xeguc-no-wakefix` | scheduler 3: do not reload GuC 70 before `IGGuC::systemDidWake` when it wakes up without a running GuC |
 
 Scheduler 4 only:
 

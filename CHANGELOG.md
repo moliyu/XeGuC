@@ -5,7 +5,7 @@ each one is checked byte for byte before it is used.
 
 ## [Unreleased]
 
-## [Unreleased] (0.2.0-beta.3)
+## [0.2.0-beta.3] - 2026-12-13
 
 ### Fixed
 - Scheduler 3: wake from a sleep state that resets the GT (S0ixStandby / S0i2.0) panicked in `IGGuC::loadBinary`
